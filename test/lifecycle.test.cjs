@@ -33,13 +33,14 @@ function clientFixture(){
    CloseAction:{DoNotRestart:1},SemanticTokensRegistrationType:{method:'semantic'},
    SemanticTokensRefreshRequest:{type:'refresh'},PublishDiagnosticsNotification:{type:'diagnostics'}}});
  const session=new api.Session('rootless:',undefined,[],{info(){},error(){}},undefined);
- return {api,session,Client,options:()=>options,configure:value=>configured=value,stops:()=>stopCalls};
+ const document={uri:uri('/fixture/loose.mgn'),version:1};session.rootless.set(document.uri.toString(),{document});
+ return {api,session,document,Client,options:()=>options,configure:value=>configured=value,stops:()=>stopCalls};
 }
 test('semantic cancellation watchdog uses a real 3 second deadline',async()=>{
  const f=clientFixture();await f.session.start();
  let cancel,resolve,cancelled=false;
  const token={onCancellationRequested:cb=>(cancel=cb,disposable),get isCancellationRequested(){return cancelled;}};
- const task=f.options().middleware.provideDocumentSemanticTokens({version:1},token,()=>new Promise(r=>resolve=r));
+ const task=f.options().middleware.provideDocumentSemanticTokens(f.document,token,()=>new Promise(r=>resolve=r));
  cancelled=true;const started=Date.now();cancel();
  await wait(2800);assert.equal(f.session.stopped,false);
  await wait(450);assert.equal(f.session.stopped,true);
@@ -50,10 +51,10 @@ test('completed cancellation clears watchdog; stale generations return no tokens
  const f=clientFixture();await f.session.start();
  let cancel,resolve,cancelled=false;
  const token={onCancellationRequested:cb=>(cancel=cb,disposable),get isCancellationRequested(){return cancelled;}};
- const request=f.options().middleware.provideDocumentSemanticTokens({version:1},token,()=>new Promise(r=>resolve=r));
+ const request=f.options().middleware.provideDocumentSemanticTokens(f.document,token,()=>new Promise(r=>resolve=r));
  cancelled=true;cancel();resolve({data:[1]});assert.equal(await request,null);
  await wait(3200);assert.equal(f.session.stopped,false);
- const request2=f.options().middleware.provideDocumentSemanticTokens({version:1},
+ const request2=f.options().middleware.provideDocumentSemanticTokens(f.document,
   {onCancellationRequested:()=>disposable,isCancellationRequested:false},()=>new Promise(r=>resolve=r));
  f.session.invalidate();resolve({data:[1]});assert.equal(await request2,null);
  await f.session.stop();

@@ -1,8 +1,6 @@
 const vscode=require('vscode'),assert=require('node:assert/strict'),fs=require('node:fs');
 async function until(fn,label){const end=Date.now()+20000;while(Date.now()<end){if(await fn())return;await new Promise(r=>setTimeout(r,50));}throw Error('Timeout: '+label);}
-function servers(){return fs.readFileSync('/proc/'+process.pid+'/task/'+process.pid+'/children','utf8').trim().split(' ').filter(Boolean).filter(pid=>{
- try{return fs.readFileSync('/proc/'+pid+'/cmdline','utf8').includes('/lsp/server.py');}catch{return false;}
-}).sort();}
+const servers=require('./servers.cjs').ownedServers;
 async function tokens(document,expected,label){
  await until(async()=>{
   const result=await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens',document.uri);

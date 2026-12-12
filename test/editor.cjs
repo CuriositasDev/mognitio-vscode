@@ -120,8 +120,7 @@ exports.run=async()=>{
     return;
   }
   // A crashed owned server must not restart until the explicit command.
-  const children=fs.readFileSync('/proc/'+process.pid+'/task/'+process.pid+'/children','utf8').trim().split(' ').filter(Boolean);
-  const servers=children.filter(pid=>{try{return fs.readFileSync('/proc/'+pid+'/cmdline','utf8').includes('/lsp/server.py');}catch{return false;}});
+  const servers=require('./servers.cjs').ownedServers();
   assert.equal(servers.length,1);
   process.kill(Number(servers[0]),'SIGKILL');
   await until(async()=>!await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens',uri),'crashed provider removed');
@@ -154,14 +153,13 @@ exports.run=async()=>{
   await until(async()=>(await vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens',uri))?.data?.length,'resolved overlap resumes root');
   assert(vscode.workspace.updateWorkspaceFolders(1,1));
   await vscode.workspace.fs.delete(independent,{recursive:true});
+  assert.notEqual(manifestDoc.languageId,'mognitio','manifest association must remain independent');
+  await require('./editing.cjs').run(doc);
   console.log('PASS installed extension: semantic paint on/off, overlays, correction, restart, dependency create/delete, dirty manifest suppression/discard, foreign diagnostics, crash/restart, root overlap/isolation/resumption');
 
 
   // The runner checks these owned PIDs after Extension Host shuts down.
-  const owned=fs.readFileSync('/proc/'+process.pid+'/task/'+process.pid+'/children','utf8')
-    .trim().split(' ').filter(Boolean).filter(pid=>{
-      try{return fs.readFileSync('/proc/'+pid+'/cmdline','utf8').includes('/lsp/server.py');}catch{return false;}
-    });
+  const owned=require('./servers.cjs').ownedServers();
   assert(owned.length);
   fs.writeFileSync(path.join(paint,'owned-servers.json'),JSON.stringify(owned));
 };

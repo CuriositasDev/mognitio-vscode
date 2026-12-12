@@ -7,7 +7,7 @@ const doc=name=>({uri:uri(pathToFileURL('/fixture/'+name).href),version:1,langua
 const tick=()=>new Promise(r=>setImmediate(r));
 function fixture(t){
  const registrations=new Map(),synced=new Set(),events=[],shown=new Map(),notifications=new Map(),logs=[];
- const methods={DidOpenTextDocumentNotification:'open',DidChangeTextDocumentNotification:'change',DidCloseTextDocumentNotification:'close',SemanticTokensRegistrationType:'semantic'};
+ const methods={DidOpenTextDocumentNotification:'open',DidChangeTextDocumentNotification:'change',DidCloseTextDocumentNotification:'close',DidSaveTextDocumentNotification:'save',SemanticTokensRegistrationType:'semantic'};
  const features=Object.fromEntries(Object.values(methods).map(method=>[method,{
   openDocuments:synced,
   register(data){registrations.set(method+':'+data.id,data.registerOptions);events.push([method,'register',data.id]);
@@ -47,7 +47,7 @@ test('per-document selectors retain existing registrations and synchronize close
  assert.deepEqual(f.registrations.get('semantic:'+aId).legend,{tokenTypes:['variable'],tokenModifiers:[]});
  let release;f.hold(new Promise(r=>release=r));let finished=false;
  const removing=f.members([b]).then(()=>finished=true);await tick();assert(!finished);assert(!f.registrations.has('semantic:'+aId));
- release();await removing;assert.equal(f.registrations.size,4);assert(f.events.some(e=>e[0]==='close'&&e[1]==='send'));
+ release();await removing;assert.equal(f.registrations.size,5);assert(f.events.some(e=>e[0]==='close'&&e[1]==='send'));
 });
 test('retired membership cannot restore diagnostics after asynchronous conversion or reacquisition',async t=>{
  const f=fixture(t),a=doc('a.mgn'),b=doc('b.mgn'),foreign=doc('foreign.mgn');await f.session.start();await f.members([a,b]);
@@ -60,4 +60,14 @@ test('retired membership cannot restore diagnostics after asynchronous conversio
  assert.equal(f.session.diagnostics.sequence.size,0);await f.members([a,b]);
  f.session.client.protocol2CodeConverter.asDiagnostics=async d=>d;f.publish(a,[{message:'fresh'}]);await tick();assert.equal(f.shown.get(a.uri.toString())[0].message,'fresh');
  await f.session.stop();assert.equal(f.shown.size,0);
+});
+test('rootless full-token guards reject foreign, retired and reacquired ownership',async t=>{
+ const f=fixture(t),a=doc('a.mgn'),foreign=doc('foreign.mgn');await f.session.start();await f.members([a]);
+ const token={onCancellationRequested:()=>disposable,isCancellationRequested:false};
+ const request=(document,next)=>f.options().middleware.provideDocumentSemanticTokens(document,token,next);
+ assert.equal(await request(foreign,async()=>{throw Error('foreign request reached transport');}),null);
+ let release;const old=request(a,()=>new Promise(r=>release=r));await f.members([]);await f.members([a]);
+ release({data:[1]});assert.equal(await old,null);
+ assert.deepEqual(await request(a,async()=>({data:[2]})),{data:[2]});
+ await f.members([]);assert.equal(await request(a,async()=>{throw Error('retired request reached transport');}),null);
 });
