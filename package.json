@@ -77,7 +77,7 @@
     "integration:compatibility": "node test/run-compatibility.cjs"
   },
   "dependencies": {
-    "vscode-languageclient": "10.1.1"
+    "vscode-languageclient": "12.0.0"
   },
   "devDependencies": {
     "@types/node": "20.19.43",
