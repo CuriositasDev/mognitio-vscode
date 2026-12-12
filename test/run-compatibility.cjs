@@ -9,7 +9,17 @@ const {spawnSync}=require('node:child_process'),fs=require('node:fs'),os=require
  fs.writeFileSync(path.join(root,'src/sample.mgn'),'namespace Example;\nlet value: Int = 1;\n');
  const config=path.join(directory,'server.json'),trace=path.join(directory,'trace.jsonl');
  fs.writeFileSync(config,'{}');fs.writeFileSync(trace,'');
- const server=path.join(directory,'server');fs.copyFileSync(path.resolve('test/compatibility-server.py'),server);fs.chmodSync(server,0o755);
+ const probe=process.env.MOGNITIO_TEST_REJECT_CANDIDATE;
+ const server=path.join(directory,'server');
+ if(probe){
+  fs.writeFileSync(server,[
+   '#!/bin/sh',
+   'echo "$@" >> "$MOGNITIO_COMPAT_TRACE"',
+   'exec "$MOGNITIO_TEST_REJECT_CANDIDATE" "$@"',
+   ''
+  ].join('\n'));
+ }else fs.copyFileSync(path.resolve('test/compatibility-server.py'),server);
+ fs.chmodSync(server,0o755);
  fs.writeFileSync(path.join(user,'User/settings.json'),JSON.stringify({'mognitio.serverPath':server,
   'editor.semanticHighlighting.enabled':true,'security.workspace.trust.enabled':false,'workbench.startupEditor':'none'}));
  const executable=await downloadAndUnzipVSCode(process.env.MOGNITIO_TEST_VSCODE||'1.91.0');
@@ -24,9 +34,9 @@ const {spawnSync}=require('node:child_process'),fs=require('node:fs'),os=require
  let passed=false;
  try{
   await runTests({vscodeExecutablePath:executable,extensionDevelopmentPath:harness,
-   extensionTestsPath:path.resolve('test/compatibility.cjs'),launchArgs:[workspace,'--user-data-dir='+user,
+   extensionTestsPath:path.resolve(probe?'test/reject-candidate.cjs':'test/compatibility.cjs'),launchArgs:[workspace,'--user-data-dir='+user,
     '--extensions-dir='+extensions,'--skip-welcome','--skip-release-notes','--disable-gpu','--no-sandbox'],
-   extensionTestsEnv:{MOGNITIO_COMPAT_CONFIG:config,MOGNITIO_COMPAT_TRACE:trace}});
+   extensionTestsEnv:{MOGNITIO_TEST_REJECT_CANDIDATE:probe||'',MOGNITIO_COMPAT_CONFIG:config,MOGNITIO_COMPAT_TRACE:trace}});
   passed=true;
  }finally{
   if(passed)fs.rmSync(directory,{recursive:true,force:true,maxRetries:5,retryDelay:100});
