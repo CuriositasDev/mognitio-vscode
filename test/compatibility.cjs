@@ -7,7 +7,7 @@ exports.run=async()=>{
  const root=vscode.workspace.workspaceFolders[0].uri,uri=vscode.Uri.joinPath(root,'src/sample.mgn');
  const document=await vscode.workspace.openTextDocument(uri);await vscode.window.showTextDocument(document);
  const extension=vscode.extensions.getExtension('mognitio.mognitio');assert(extension);await extension.activate();
- assert.equal(extension.packageJSON.version,'0.2.0');
+ assert.equal(extension.packageJSON.version,require('../package.json').version);
  const messages=()=>fs.readFileSync(trace,'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
  const tokens=()=>vscode.commands.executeCommand('vscode.provideDocumentSemanticTokens',uri);
  const errors=u=>vscode.languages.getDiagnostics(u).filter(d=>d.source==='Mognitio');

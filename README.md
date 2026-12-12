@@ -7,16 +7,16 @@ compiler and language server.
 
 | Extension | Mognitio language server | VS Code | Platform |
 |---|---|---|---|
-| 0.2.0 | Stable servers declaring editor profile 1, plus the legacy releases below | 1.91.0 or later | Linux amd64 desktop; Ubuntu 24.04 and 26.04 |
+| 0.2.0–0.2.1 | Stable servers declaring editor profile 1, plus the legacy releases below | 1.91.0 or later | Linux amd64 desktop; Ubuntu 24.04 and 26.04 |
 | 0.1.2 | 0.15.x formal releases, 1.0.0 and 1.1.0 | 1.91.0 or later | Linux amd64 desktop; Ubuntu 24.04 and 26.04 |
 
-Extension versions and language versions are independent. The 0.2.0 connection
+Extension versions and language versions are independent. The 0.2 series connection
 policy checks the exact server identity, editor profile declaration and required
 UTF-16, full synchronization, save and full semantic-token capabilities before
 sending documents. Invalid declarations never fall back to legacy compatibility.
-For servers without a declaration, 0.2.0 accepts stable 0.15.x and 1.n.0
+For servers without a declaration, both 0.2 releases accept stable 0.15.x and 1.n.0
 releases for n from 0 to 9. If you use 0.1.2 with a newer server, update
-the extension to 0.2.0 first.
+the extension to 0.2.0 or later first.
 Prereleases and build-metadata variants are rejected by the distributed extension.
 
 The extension requests full semantic tokens only. It declines dynamic feature

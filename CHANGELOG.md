@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Update the bundled language client to 12.0.0 and use patched minimatch versions in the extension and packaging tools.
+- Keep the minimum VS Code version and supported language server versions unchanged.
+
 ## 0.2.0
 
 - Validate formal server identities, editor profile 1 and mandatory capabilities before synchronization or feature registration.

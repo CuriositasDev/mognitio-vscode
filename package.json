@@ -2,7 +2,7 @@
   "name": "mognitio",
   "displayName": "Mognitio",
   "description": "Language support for Mognitio",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "mognitio",
   "license": "MIT",
   "engines": {
@@ -88,5 +88,10 @@
     "typescript": "7.0.2",
     "vscode-oniguruma": "2.0.1",
     "vscode-textmate": "9.4.1"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.9"
+    }
   }
 }
