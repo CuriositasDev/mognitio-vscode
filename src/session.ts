@@ -6,20 +6,40 @@ import { promises as fs, constants } from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
-  LanguageClient, InitializeParams, ErrorAction, CloseAction, State,
-  DidOpenTextDocumentNotification, DidChangeTextDocumentNotification, DidCloseTextDocumentNotification,
+  LanguageClient, InitializeParams, MessageTransports, ErrorAction, CloseAction, State,
+  DidOpenTextDocumentNotification, DidChangeTextDocumentNotification, DidCloseTextDocumentNotification, DidSaveTextDocumentNotification,
   TextDocumentSyncKind,
   SemanticTokensRegistrationType, SemanticTokensRefreshRequest, PublishDiagnosticsNotification
 } from 'vscode-languageclient/node';
-import { compatibleVersion, compatibleCapabilities, contains } from './policy';
+import { compatibleVersion, selectedClientCapabilities, contains } from './policy';
+import { guardedTransports } from './transport';
 import { DiagnosticGate } from './diagnostics';
 import { ManifestBaseline, ManifestDiagnostics } from './manifest';
 
 const execute = promisify(execFile);
 class Client extends LanguageClient {
   folder?: vscode.WorkspaceFolder;
+  probedVersion = '';
+  expectedDevelopment?: string;
+  connectionBasis?: string;
+  protected async createMessageTransports(encoding: string): Promise<MessageTransports> {
+    return guardedTransports(await super.createMessageTransports(encoding), this.probedVersion,
+      this.expectedDevelopment, basis => {this.connectionBasis = basis;});
+  }
+  async stop(timeout?: number): Promise<void> {
+    // languageclient 10.1.1 calls stop without awaiting it when initialize
+    // fails, while its state is still Starting. Session owns process teardown
+    // for these failures; consume only this expected library state error.
+    const initializing = this.state === State.Starting || this.state === State.StartFailed;
+    try {await super.stop(timeout);}
+    catch (error) {
+      if (!initializing || !(error instanceof Error) ||
+          !error.message.startsWith("Client is not running and can't be stopped.")) throw error;
+    }
+  }
   protected fillInitializeParams(params: InitializeParams): void {
     super.fillInitializeParams(params);
+    params.capabilities = selectedClientCapabilities(params.capabilities);
     params.processId = process.pid;
     params.rootUri = this.folder?.uri.toString() ?? null;
     params.workspaceFolders = this.folder ? [{uri: this.folder.uri.toString(), name: this.folder.name}] : null;
@@ -71,6 +91,7 @@ export class Session {
     const open = client.getFeature(DidOpenTextDocumentNotification.method);
     const change = client.getFeature(DidChangeTextDocumentNotification.method);
     const close = client.getFeature(DidCloseTextDocumentNotification.method);
+    const save = client.getFeature(DidSaveTextDocumentNotification.method);
     const semantic = client.getFeature(SemanticTokensRegistrationType.method);
     for (const [key, owned] of this.rootless) if (desired.get(key) !== owned.document) {
       this.rootless.delete(key);
@@ -80,7 +101,7 @@ export class Session {
       // Await close before another session can acquire this document. The send
       // provider also updates the client's synchronized-document bookkeeping.
       if ([...open.openDocuments].includes(owned.document)) await close.getProvider(owned.document)?.send(owned.document);
-      open.unregister(id); change.unregister(id); close.unregister(id);
+      open.unregister(id); change.unregister(id); close.unregister(id); save.unregister(id);
       this.cache.delete(key);
       this.diagnostics.forget(key);
       client.diagnostics?.delete(owned.document.uri);
@@ -95,6 +116,8 @@ export class Session {
       }}];
       const registerOptions = {documentSelector};
       close.register({id, registerOptions});
+      const saveOptions = {...registerOptions, includeText: false};
+      save.register({id, registerOptions: saveOptions});
       change.register({id, registerOptions: {...registerOptions, syncKind: TextDocumentSyncKind.Full}});
       semantic.register({id, registerOptions: {...client.initializeResult!.capabilities.semanticTokensProvider!, documentSelector}});
       // Register last: this synchronizes documents opened before registration.
@@ -211,9 +234,9 @@ export class Session {
   async start(): Promise<void> {
     const command = await executable();
     this.output.info('Selected language server: ' + command);
-    const {stdout} = await execute(command, ['--version'], {timeout: 10000, maxBuffer: 4096});
+    const {stdout, stderr} = await execute(command, ['--version'], {timeout: 10000, maxBuffer: 4096});
     const match = /^mognitio-lsp ([^\r\n]+)\n$/.exec(stdout);
-    if (!match || !compatibleVersion(match[1], this.expected)) throw new Error('Incompatible server at ' + command + ': ' + stdout.trim());
+    if (stderr || !match || match[0] !== stdout || !compatibleVersion(match[1], this.expected)) throw new Error('Invalid language server version probe at ' + command + ': ' + stdout.trim() + '. Select a compatible formal server and restart.');
     const epoch = ++this.epoch;
     const client = new Client('mognitio:' + this.key, 'Mognitio', async () => {
       const child = spawn(command, ['--stdio'], {detached: true, stdio: 'pipe', shell: false});
@@ -240,8 +263,16 @@ export class Session {
         didOpen: (doc, next) => this.synchronize(() => next(doc)),
         didChange: (event, next) => this.synchronize(() => next(event)),
         didClose: (doc, next) => this.synchronize(() => next(doc)),
+        didSave: (doc, next) => this.synchronize(() => next(doc)),
+        handleRegisterCapability: async () => {throw new Error('Server capability registration is not supported.');},
+        handleUnregisterCapability: async () => {throw new Error('Server capability unregistration is not supported.');},
         provideDocumentSemanticTokens: async (document, token, next) => {
-          if (this.stopped || this.pendingSynchronization) return null;
+          const key = document.uri.toString();
+          const ownership = this.rootless.get(key);
+          const owns = () => this.folder ? document.uri.scheme === 'file' && !document.uri.authority &&
+            document.uri.fsPath.endsWith('.mgn') && contains(path.join(this.folder.uri.fsPath, 'src'), document.uri.fsPath)
+            : this.rootless.get(key) === ownership && ownership?.document === document;
+          if (this.stopped || this.pendingSynchronization || token.isCancellationRequested || !owns()) return null;
           const generation = this.generation, version = document.version;
           let watchdog: NodeJS.Timeout | undefined;
           const cancellation = token.onCancellationRequested(() => {
@@ -251,7 +282,7 @@ export class Session {
           try {
             const result = await next(document, token);
             if (this.stopped || epoch !== this.epoch || generation !== this.generation ||
-                version !== document.version || token.isCancellationRequested) return null;
+                version !== document.version || token.isCancellationRequested || !owns()) return null;
             return result;
           } finally {
             cancellation.dispose();
@@ -261,6 +292,8 @@ export class Session {
       }
     });
     client.folder = this.folder;
+    client.probedVersion = match[1];
+    client.expectedDevelopment = this.expected;
     this.client = client;
     // Register before start: pending handlers replace the built-in receiver before
     // initialized is sent. The built-in diagnostic queue discards params.version.
@@ -294,15 +327,11 @@ export class Session {
       await Promise.race([client.start(), new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('Language server startup timed out.')), 10000);
       })]);
-      const result = client.initializeResult;
-      if (!result || result.serverInfo?.version !== match[1] ||
-          !compatibleVersion(result.serverInfo?.version, this.expected) ||
-          !compatibleCapabilities(result.capabilities)) throw new Error('Language server identity or required capabilities do not match.');
     } catch (error) {
       await this.stop();
       throw error;
     } finally {if (timer) clearTimeout(timer);}
-    this.output.info('Connected language server: ' + command + ' (mognitio-lsp ' + match[1] + ')');
+    this.output.info('Connected language server: ' + command + ' (mognitio-lsp ' + match[1] + ', ' + client.connectionBasis + ')');
     this.watchers.push(client.onRequest(SemanticTokensRefreshRequest.type, async () => {
       this.invalidate();
     }));

@@ -2,7 +2,7 @@
   "name": "mognitio",
   "displayName": "Mognitio",
   "description": "Language support for Mognitio",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "publisher": "mognitio",
   "license": "MIT",
   "engines": {
@@ -73,7 +73,8 @@
     "test": "node --test test/*.test.cjs",
     "package": "npm run compile && vsce package --no-dependencies",
     "integration": "node test/run.cjs",
-    "package:prerelease": "npm run compile && vsce package --no-dependencies --pre-release"
+    "package:prerelease": "npm run compile && vsce package --no-dependencies --pre-release",
+    "integration:compatibility": "node test/run-compatibility.cjs"
   },
   "dependencies": {
     "vscode-languageclient": "10.1.1"

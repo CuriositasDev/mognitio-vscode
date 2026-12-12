@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+- Validate formal server identities, editor profile 1 and mandatory capabilities before synchronization or feature registration.
+- Preserve migration support for undeclared 0.15.x and 1.0.0 through 1.9.0 minor initial releases. Production builds continue to reject prereleases.
+- Advertise and register only protected full semantic tokens, rejecting dynamic capability registration and unregistration without altering active providers.
+- Apply the same synchronization, save notifications, ownership, freshness and cancellation guards to project and standalone files.
+- Report the connection basis in Output and retain lexical highlighting after a rejected connection.
+
 ## 0.1.2
 
 - Send watched-file notifications in session FIFO order while invalidating tokens immediately; coalesce only adjacent duplicate changes still waiting to start.
