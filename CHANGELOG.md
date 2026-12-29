@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- Update the bundled semver library to 7.8.6 for version range parsing.
+- Update parse5 to 8.1.1 in the packaging tools. VS Code and language server compatibility remain unchanged.
+
 ## 0.2.1
 
 - Update the bundled language client to 12.0.0 and use patched minimatch versions in the extension and packaging tools.
