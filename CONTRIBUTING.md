@@ -35,8 +35,9 @@ whitespace. Report commands, outcomes, and any unverified behavior honestly.
 Use sanitized summaries when raw output contains local paths or other
 machine-specific details.
 
-Use Node.js 24 for development and the integration runner. The bundled client
-targets the Node.js runtime provided by the minimum supported VS Code version.
+Use Node.js 24.x (at least 24.5.0) for development and the integration runner.
+The bundled client targets the Node.js runtime provided by the minimum supported
+VS Code version.
 Run the integration checks on VS Code 1.91.0 and a supported Linux desktop with
 a display (a headless X server is sufficient):
 
