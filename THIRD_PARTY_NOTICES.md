@@ -170,7 +170,7 @@ without any warranty or condition, and no contributor
 will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim._**
 
-## semver 7.8.5
+## semver 7.8.6
 
 The ISC License
 
