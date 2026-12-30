@@ -255,7 +255,9 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
 
 // Only a known change to a project input can be resolved by fresh consent.
 export class InputsChanged extends Error {
-  constructor(readonly paths: string[], readonly directory?: string) {super('Project inputs changed. Retry the command.');}
+  constructor(readonly paths: string[], readonly directory?: string, readonly partial?: ReadonlyMap<string,string>) {
+    super('Project inputs changed. Retry the command.');
+  }
 }
 
 export async function listInputs(root: string, tracking?: InputTracking): Promise<Map<string,string>> {
@@ -284,22 +286,25 @@ export async function inspectInputs(root: string, tracking?: InputTracking) {
   };
   const visit = async (name: string): Promise<void> => {
     const entries = await children(name).catch(error => {
-      if (missing(error)) throw new InputsChanged([],name);
+      if (missing(error)) throw new InputsChanged([],name,stamps);
       throw error;
     });
+    // Account for every source in this listing before descending. A lost
+    // child directory must not hide its siblings later in the same listing.
+    const removed: string[] = [];
     for (const entry of entries) {
+      if (entry.isDirectory()) continue;
       const child = path.join(name, entry.name);
       if (entry.isSymbolicLink()) throw new Error('Remove the link from the source tree: ' + child);
-      if (entry.isDirectory()) await visit(child);
-      else if (entry.name.endsWith('.mgn')) {
-        try {await add(child);}
-        catch (error) {
-          // The directory listing saw this source even if it is already gone.
-          if (missing(error)) throw new InputsChanged([child]);
-          throw error;
-        }
+      if (!entry.name.endsWith('.mgn')) continue;
+      try {await add(child);}
+      catch (error) {
+        if (!missing(error)) throw error;
+        removed.push(child);
       }
     }
+    if (removed.length) throw new InputsChanged(removed,undefined,stamps);
+    for (const entry of entries) if (entry.isDirectory()) await visit(path.join(name,entry.name));
   };
   try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
   await visit('src');

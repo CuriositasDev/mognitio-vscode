@@ -159,9 +159,18 @@ export class ProjectOperation {
     this.check(approval);
     const prepared = state.revision;
     let publishing = false, inputsChanged = false;
+    // Draft edits invalidate diagnostics. Only an observed disk change
+    // can invalidate the compiled inputs. Let the CLI finish reporting.
+    let diskChanged = false, staging = false;
+    const reason = 'Project inputs changed. Output was not published. Run Build again.';
+    const revoke = () => {
+      if (staging && diskChanged && !state.observing) this.cancel(reason);
+    };
     const tracking: NonNullable<ProjectState['executing']> = {
       stamps:snapshot.stamps, changed:false,
+      diskChanged: () => {diskChanged = true; revoke();},
       observing: pending => {
+        if (!pending) revoke();
         if (publishing) void supervisor.observing(pending).catch(() => this.cancel());
       },
       manifestChanged: current => {
@@ -172,7 +181,11 @@ export class ProjectOperation {
     };
     state.executing = tracking;
     const membership = this.host.generation, workspaceFolders = folders();
-    const checkOutput = () => this.destination(approval,report);
+    const checkOutput = () => {
+      staging = true;
+      if (diskChanged) throw new Error(reason);
+      return this.destination(approval,report);
+    };
     const result = await supervisor.execute({workspaceFolders,output,expectedEntry:entry,command,args,inputs:snapshot.files},{
       beforeLaunch: () => {
         this.check(approval);
@@ -209,7 +222,7 @@ export class ProjectOperation {
     let revision = this.selection.initialRevision;
     for (;;) {
       const run = await this.attempt(approval,revision,terminal,report);
-      run.tracking.observing = run.tracking.manifestChanged = undefined;
+      run.tracking.diskChanged = run.tracking.observing = run.tracking.manifestChanged = undefined;
       if (run.result.status !== 'retry') return run;
       this.state.executing = undefined;
       this.check(approval);
