@@ -102,7 +102,8 @@ def pending(root):
 class SourceWatch:
     """One queue per launch attempt, shared by enumeration, diagnostics and publication."""
 
-    def __init__(self, root, libc, selector):
+    def __init__(self, root, libc, selector, send):
+        self.send = send
         self.root = root
         self.libc = libc
         self.selector = selector
@@ -168,6 +169,13 @@ class SourceWatch:
                 self.paths.pop(wd)
                 self.libc.inotify_rm_watch(self.stream.fileno(), wd)
 
+    def invalidate_links(self):
+        # One notification per attempt, even when the original files are
+        # restored before the next checkpoint or the CLI is still running.
+        if self.send:
+            self.send({'type': 'invalidated', 'reason': 'inputs'})
+            self.send = None
+
     def draining(self, items):
         # Our own directory and file opens also occupy the inotify queue.
         # Consume events throughout both launch and final verification.
@@ -202,6 +210,8 @@ class SourceWatch:
         except OSError as error:
             self.error = error
             self.close()
+        if self.changed:
+            self.invalidate_links()
         return self.changed
 
     def observe(self, events, listing):
@@ -911,13 +921,14 @@ class Supervisor:
         # Only a known input change can be resolved by fresh consent.
         # Lost project identity, unsafe paths and I/O errors stay failures.
         changed_paths = []
-        monitor = self.source_events = SourceWatch(self.root, self.libc, self.selector)
+        monitor = self.source_events = SourceWatch(self.root, self.libc, self.selector, self.send)
         monitor.watch(self.root, True)
         try:
             launch_stamps = self.check_inputs(inputs)
         except InputScanLimit as error:
             return {'status': 'cancelled', 'error': str(error), 'outputComplete': True}
         except InputsChanged as change:
+            monitor.invalidate_links()
             changed_paths = change.paths
         generated = os.path.join(self.toolchain.private_directory, 'build-output')
         argv = [self.toolchain.executable, command, 'mognitio.toml']
@@ -988,6 +999,8 @@ class Supervisor:
                         shutil.rmtree(duplicate)
                 else:
                     result['confirmedStderr'] = text
+            except InputsChanged:
+                monitor.invalidate_links()
             except (OSError, ValueError):
                 pass
         if not self.cleanup_confirmed:
@@ -1027,6 +1040,7 @@ class Supervisor:
             except InputScanLimit as error:
                 result.update(status='cancelled', error=str(error))
             except InputsChanged:
+                monitor.invalidate_links()
                 # The CLI already ran. Stop before publication without retrying
                 # the command or retiring the previous, untouched artifact.
                 result.update(status='cancelled', error='Project inputs changed. Output was not published. Run Build again.')

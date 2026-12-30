@@ -65,7 +65,7 @@ export class ProjectSupervisor {
   private closeResolve!: () => void;
 
   constructor(extensionPath: string, readonly root: string, readonly operationId: string,
-              private invalidated?: (reason: 'root' | 'entry' | 'manifest') => void) {
+              private invalidated?: (reason: 'root' | 'entry' | 'manifest' | 'inputs') => void) {
     this.exited = new Promise(resolve => this.closeResolve = resolve);
     this.child = spawn('/usr/bin/python3', ['-I', '-B', join(extensionPath, 'runtime', 'supervisor.py'), root, operationId],
       {stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true});
@@ -189,7 +189,7 @@ export class ProjectSupervisor {
           task.reject(new WorkspaceFolderError(message.error,message.workspaceFolder));
         } else if (message.error) task.reject(new Error(message.error));
         else task.resolve(message.result);
-      } else if (message.type === 'invalidated' && (message.reason === 'root' || message.reason === 'entry' || message.reason === 'manifest')) {
+      } else if (message.type === 'invalidated' && ['root','entry','manifest','inputs'].includes(message.reason)) {
         this.invalidated?.(message.reason);
       } else if (message.type === 'launch') {
         let allowed = false;
