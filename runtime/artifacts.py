@@ -60,7 +60,7 @@ def _absolute(path):
     if not isinstance(path, str) or not path or "\0" in path or not os.path.isabs(path):
         raise ArtifactsError("An absolute filesystem path is required")
     path.encode("utf-8", "strict")
-    return Path(os.path.normpath(path))
+    return Path(path)
 
 
 def _resolved(path):
@@ -89,18 +89,24 @@ def _inside(path, root):
 
 def _workspace_contains(path, folders):
     resolved = _resolved(path)
+    path = Path(path)
     return any(_inside(path, _absolute(folder)) or
                _inside(resolved, _resolved(_absolute(folder))) for folder in folders)
 
 
 def _trace(path):
-    """Record each encountered directory entry, including intermediate selectors."""
+    """Resolve components in kernel order, retaining every followed selector."""
+    spelling = str(path)
+    _absolute(spelling)
     result = []
-    pending = list(_absolute(str(path)).parts[1:])
+    pending = spelling.split("/")[1:]
     current = Path("/")
     links = 0
     while pending:
-        current = current / pending.pop(0)
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        current = current.parent if part == ".." else current / part
         info = current.lstat()
         target = os.readlink(current) if stat.S_ISLNK(info.st_mode) else None
         result.append((str(current), (_id(info), info.st_mode) if stat.S_ISDIR(info.st_mode)
@@ -109,9 +115,12 @@ def _trace(path):
             links += 1
             if links > 40:
                 raise ArtifactsError("Too many executable path links")
-            expanded = Path(os.path.normpath(str(current.parent / target)))
-            pending = list(expanded.parts[1:]) + pending
-            current = Path("/")
+            # Expanding before interpreting '..' is essential: a preceding link
+            # can select a different parent than the lexical path would suggest.
+            current = Path("/") if target.startswith("/") else current.parent
+            pending = target.split("/") + pending
+        elif pending and not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError("An executable path component is not a directory")
     return current, result
 
 
@@ -124,7 +133,7 @@ def _read_file(path):
                                      dir_fd=directory)
             os.close(directory)
             directory = next_directory
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
     finally:
         os.close(directory)
     try:
@@ -237,7 +246,7 @@ def _payload(root, copy_to=None):
             raise ArtifactsError("Native adapter identity mismatch")
         if version in ("2.0.0", "2.0.1"):
             for name in ("LICENSE", "NOTICES.txt", "ASMJIT-LICENSE.txt"):
-                if not (root / name).read_bytes().strip():
+                if not _read_file(root / name)[0].strip():
                     raise ArtifactsError("Missing formal release notice")
         for name, stamp in stamps.items():
             if _stamp((root / name).lstat()) != stamp:
@@ -272,7 +281,9 @@ class Toolchain:
         os.chmod(self.private_directory, 0o700)
         try:
             self.source_directory_fd = os.open(self.distribution, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            self.source_entry_fd = os.open(self.distribution / "bin/mgn", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            self.source_entry_fd = os.open(self.distribution / "bin/mgn", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            if not stat.S_ISREG(os.fstat(self.source_entry_fd).st_mode):
+                raise ArtifactsError("The selected CLI must be a regular file")
             copy = Path(self.private_directory) / "toolchain"
             copy.mkdir(mode=0o700)
             self.identity, self.manifest, self.stamps, self.directories = _payload(self.distribution, copy)
@@ -288,16 +299,17 @@ class Toolchain:
 
     def _select(self):
         explicit = self.configured != ""
-        candidates = [str(_absolute(self.configured))] if explicit else [
-            str(Path(directory) / "mgn") for directory in self.path_env.split(os.pathsep)
+        if explicit:
+            _absolute(self.configured)
+        candidates = [self.configured] if explicit else [
+            os.path.join(directory, "mgn") for directory in self.path_env.split(os.pathsep)
             if directory and os.path.isabs(directory)]
         for candidate in candidates:
-            path = Path(candidate)
-            if not explicit and not os.path.lexists(path):
+            if not explicit and not os.path.lexists(candidate):
                 continue
             try:
-                actual, trace = _trace(path)
-                if not explicit and _workspace_contains(path, self.folders):
+                actual, trace = _trace(candidate)
+                if not explicit and _workspace_contains(candidate, self.folders):
                     continue
                 raw, info = _read_file(actual)
                 if not os.access(actual, os.X_OK, effective_ids=True):
@@ -316,7 +328,7 @@ class Toolchain:
                         raise ArtifactsError("Unknown CLI forwarding script") from error
                     if raw != ("#!/bin/sh\nexec " + shlex.quote(transfer) + ' "$@"\n').encode():
                         raise ArtifactsError("Unknown CLI forwarding format; specify bin/mgn directly")
-                    actual, forward_trace = _trace(_absolute(transfer))
+                    actual, forward_trace = _trace(transfer)
                     trace += forward_trace
                 if actual.name != "mgn" or actual.parent.name != "bin":
                     raise ArtifactsError("Specify the official distribution's bin/mgn")
@@ -324,7 +336,7 @@ class Toolchain:
                 if not explicit and (_workspace_contains(actual, self.folders) or
                                      _workspace_contains(root, self.folders)):
                     continue
-                return str(path), root, trace
+                return candidate, root, trace
             except (OSError, RuntimeError) as error:
                 raise ArtifactsError("Cannot inspect the selected CLI; specify an installed bin/mgn") from error
         raise ArtifactsError("No eligible executable mgn was found on PATH")
@@ -545,7 +557,7 @@ class OutputTarget:
                 not os.access(f"/proc/self/fd/{self.stage_fd}", os.X_OK, effective_ids=True)):
             raise ArtifactsError("The destination cannot execute the completed artifact; choose another directory")
 
-    def publish(self):
+    def publish(self, may_rename=None):
         if self.lock_fd is None or self.stage_fd is None:
             raise ArtifactsError("A staged artifact and the publication lock are required")
         self.revalidate()
@@ -563,10 +575,14 @@ class OutputTarget:
                 raise ArtifactsError("This system cannot publish without replacing existing files") from error
             rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
             rename.restype = ctypes.c_int
+            if may_rename is not None and not may_rename():
+                return None
             if rename(self.stage_directory_fd, b"artifact", self.parent_fd, os.fsencode(self.path.name), 1):
                 code = ctypes.get_errno()
                 raise ArtifactsError("Atomic publication failed: " + os.strerror(code))
         else:
+            if may_rename is not None and not may_rename():
+                return None
             os.rename("artifact", self.path.name, src_dir_fd=self.stage_directory_fd, dst_dir_fd=self.parent_fd)
         try:
             os.fsync(self.parent_fd)

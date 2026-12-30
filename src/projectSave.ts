@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
+import * as path from 'node:path';
+import {lstatSync, realpathSync, statSync} from 'node:fs';
 import {documents, ProjectState} from './projectHistory';
-import {listInputs, sameInputs, snapshot, type Inputs} from './projectContext';
+import {keyOf, listInputs, sameInputs, snapshot, stamp, type Inputs, type Project} from './projectContext';
 
 export class Cancelled extends Error {}
 export function chosen<T>(value: T | undefined): T {
@@ -15,6 +17,25 @@ function dirty(state: ProjectState) {
 
 type Item = ReturnType<typeof dirty>[number];
 
+// VS Code saves via the original URI, which may go through a workspace alias.
+// Do the final path checks in the same extension-host turn as the request.
+export function checkLocation(project: Project): void {
+  if (realpathSync.native(project.folder) !== project.root ||
+      keyOf(statSync(project.folder, {bigint:true})) !== project.key) {
+    throw new Error('The selected project changed. Select the project again.');
+  }
+}
+
+function checkSaveTarget(project: Project, item: Item, expected: string): void {
+  checkLocation(project);
+  const file = item.doc.uri.fsPath;
+  const st = lstatSync(file, {bigint:true});
+  if (item.doc.uri.scheme !== 'file' || !st.isFile() || stamp(st) !== expected ||
+      realpathSync.native(file) !== path.join(project.root,item.name)) {
+    throw new Error('The save destination changed. Review ' + item.name + ' before retrying.');
+  }
+}
+
 function unchanged(state: ProjectState, revision: number, items: Item[]): boolean {
   if (state.revision !== revision) return false;
   return dirty(state).every(now => items.some(old =>
@@ -26,8 +47,7 @@ function report(saved: Set<string>, pending: Item[]): string {
 }
 
 export async function prepareInputs(state: ProjectState, guard: () => void,
-  validate: (saved: boolean) => Promise<void>, initialRevision: number): Promise<Inputs> {
-  const saved = new Set<string>();
+  validate: (saved: boolean) => Promise<void>, initialRevision: number, saved = new Set<string>()): Promise<Inputs> {
   const root = state.project.root;
   let changed = initialRevision !== state.revision;
   try {
@@ -66,6 +86,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         }
         if (!sameInputs(stamps,current)) {changed = true; continue confirm;}
         if (!item.doc.isDirty) {saved.add(item.name); continue;}
+        checkSaveTarget(state.project,item,stamps.get(item.name)!);
         // Do not yield between the last document checks and save().
         if (!await item.doc.save()) throw new Error('Save failed or was cancelled: ' + item.name);
         saved.add(item.name);

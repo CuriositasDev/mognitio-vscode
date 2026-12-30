@@ -23,7 +23,8 @@ export interface ExecutionOptions extends SupervisorValidation {
   inputs: ReadonlyMap<string, Buffer>;
 }
 export interface ExecutionResult {
-  status: 'finished' | 'cancelled' | 'failed' | 'pending';
+  status: 'finished' | 'cancelled' | 'failed' | 'pending' | 'retry';
+  cleanupPending?: boolean;
   exitCode?: number;
   signal?: string;
   confirmedStderr?: string;
@@ -32,6 +33,8 @@ export interface ExecutionResult {
   outputComplete: boolean;
 }
 export interface ExecutionHooks {
+  beforeLaunch?(): boolean;
+  beforeCommit?(): boolean;
   started?(): void;
   stream?(stream: 'stdout' | 'stderr', bytes: Buffer): void;
   beforePublication?(): Promise<boolean | string[]>;
@@ -45,6 +48,8 @@ export class ProjectSupervisor {
   private incoming = Buffer.alloc(0);
   private pendingRequests = new Map<number, {resolve(value: any): void; reject(error: Error): void}>();
   private hooks?: ExecutionHooks;
+  private commitGranted = false;
+  private published?: ArtifactIdentity;
   private ended = false;
   private disposing?: Promise<void>;
   private errors = '';
@@ -93,7 +98,22 @@ export class ProjectSupervisor {
     this.hooks = hooks;
     const inputs: Record<string, string> = Object.create(null);
     for (const [name, bytes] of options.inputs) inputs[name] = bytes.toString('base64');
-    return this.request('execute', {...options, inputs});
+    try {
+      const result: ExecutionResult = await this.request('execute', {...options, inputs});
+      if (result.status === 'retry') this.hooks = undefined;
+      return result;
+    } catch (error) {
+      // Only a verified publication notification proves success if the final
+      // response was lost. A sent grant alone is never proof of a rename.
+      if (options.command !== 'build' || !options.output || !this.commitGranted) throw error;
+      const cleanup = 'Supervisor cleanup is unconfirmed. Check the operation before retrying.';
+      if (this.published) {
+        return {status:'finished', artifact:this.published, exitCode:0, outputComplete:true,
+          cleanupPending:true, error:cleanup};
+      }
+      return {status:'pending', outputComplete:false, cleanupPending:true,
+        error:'Publication result unknown. Inspect ' + options.output.path + ' before retrying. ' + cleanup};
+    }
   }
 
   writeInput(data: string | Buffer): Promise<void> {
@@ -150,6 +170,14 @@ export class ProjectSupervisor {
         this.pendingRequests.delete(message.seq);
         if (message.error) task.reject(new Error(message.error));
         else task.resolve(message.result);
+      } else if (message.type === 'launch' || message.type === 'commit') {
+        // The caller checks live editor state synchronously in this turn.
+        const commit = message.type === 'commit';
+        const check = commit ? this.hooks?.beforeCommit : this.hooks?.beforeLaunch;
+        let allowed = false;
+        try {allowed = this.hooks !== undefined && (!check || check());} catch { /* Deny stale approvals. */ }
+        if (commit) this.commitGranted = allowed;
+        void this.request(message.type, {allowed}).catch(() => {});
       } else if (message.type === 'started') {
         this.hooks?.started?.();
       } else if (message.type === 'stream' && ['stdout', 'stderr'].includes(message.stream)) {
@@ -163,6 +191,7 @@ export class ProjectSupervisor {
           if (!this.ended) await this.request('publish', {allowed, workspaceFolders}).catch(() => {});
         })();
       } else if (message.type === 'published') {
+        this.published = message.artifact;
         this.hooks?.published?.(message.artifact);
       }
     }

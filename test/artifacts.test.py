@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import shlex
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -303,6 +305,122 @@ class ArtifactsTests(unittest.TestCase):
         forwarder.chmod(0o755)
         toolchain = self.toolchain(forwarder)
         self.assertEqual(toolchain.distribution, path.parent.parent)
+
+    def dotdot_layout(self):
+        outer = self.root / "outer"
+        lexical = distribution(outer / "package", "1.9.0")
+        selected = distribution(self.root / "selected/package", "2.0.1")
+        (selected.parent.parent.parent / "deep").mkdir()
+        (outer / "hop").symlink_to(selected.parent.parent.parent / "deep", target_is_directory=True)
+        return outer, lexical, selected
+
+    def test_explicit_cli_resolves_dotdot_after_directory_link(self):
+        outer, lexical, selected = self.dotdot_layout()
+        spelling = str(outer / "hop/../package/bin/mgn")
+        toolchain = self.toolchain(spelling)
+        self.assertEqual(toolchain.distribution, selected.parent.parent)
+        self.assertEqual(toolchain.describe()["version"], "2.0.1")
+        (outer / "hop").unlink()
+        (outer / "deep").mkdir()
+        (outer / "hop").symlink_to(outer / "deep", target_is_directory=True)
+        with self.assertRaises(a.ArtifactsError):
+            toolchain.revalidate()
+
+    def test_link_target_resolves_dotdot_after_nested_link(self):
+        outer, _lexical, selected = self.dotdot_layout()
+        entry = outer / "entry"
+        entry.symlink_to("hop/../package/bin/mgn")
+        toolchain = self.toolchain(entry)
+        self.assertEqual(toolchain.distribution, selected.parent.parent)
+
+    def test_forwarder_resolves_dotdot_in_absolute_transfer(self):
+        outer, _lexical, selected = self.dotdot_layout()
+        entry = self.root / "forwarder"
+        transfer = str(outer / "hop/../package/bin/mgn")
+        entry.write_text("#!/bin/sh\nexec " + shlex.quote(transfer) + ' "$@"\n')
+        entry.chmod(0o755)
+        toolchain = self.toolchain(entry)
+        self.assertEqual(toolchain.distribution, selected.parent.parent)
+
+    def test_path_directory_resolves_dotdot_before_cli_selection(self):
+        outer, _lexical, selected = self.dotdot_layout()
+        toolchain = self.toolchain("", path_env=str(outer / "hop/../package/bin"))
+        self.assertEqual(toolchain.distribution, selected.parent.parent)
+
+    def test_path_dotdot_cannot_hide_workspace_distribution(self):
+        outer, _lexical, selected = self.dotdot_layout()
+        eligible = distribution(self.root / "eligible")
+        toolchain = self.toolchain("", folders=[str(selected.parent.parent)],
+                                   path_env=str(outer / "hop/../package/bin") + ":" + str(eligible.parent))
+        self.assertEqual(toolchain.distribution, eligible.parent.parent)
+
+    def test_workspace_dotdot_is_resolved_in_os_order(self):
+        outer, _lexical, selected = self.dotdot_layout()
+        eligible = distribution(self.root / "eligible")
+        workspace_spelling = str(outer / "hop/../package")
+        toolchain = self.toolchain("", folders=[workspace_spelling],
+                                   path_env=str(selected.parent) + ":" + str(eligible.parent))
+        self.assertEqual(toolchain.distribution, eligible.parent.parent)
+
+    def test_cli_trailing_directory_components_cannot_select_a_file(self):
+        path = distribution(self.root / "installed")
+        for suffix in ("/.", "/..", "/"):
+            with self.subTest(suffix=suffix), self.assertRaises(a.ArtifactsError):
+                self.toolchain(str(path) + suffix)
+
+    def test_intermediate_regular_file_cannot_be_cancelled_by_dotdot(self):
+        path = distribution(self.root / "installed")
+        ordinary = self.root / "ordinary"
+        ordinary.write_bytes(b"not a directory")
+        spelling = str(ordinary) + "/../installed/bin/mgn"
+        with self.assertRaises(a.ArtifactsError):
+            self.toolchain(spelling)
+
+    def test_selected_entry_changed_to_fifo_fails_without_blocking(self):
+        path = distribution(self.root / "installed")
+        module_path = str(Path(__file__).parents[1] / "runtime/artifacts.py")
+        script = """import os,runpy,sys
+m = runpy.run_path(sys.argv[1])
+original = os.open
+changed = False
+def replaced(path, flags, *args, **kwargs):
+ global changed
+ if not changed and os.fspath(path) == sys.argv[2]:
+  changed = True
+  os.unlink(path)
+  os.mkfifo(path, 0o755)
+ return original(path, flags, *args, **kwargs)
+os.open = replaced
+try:
+ m['Toolchain'](sys.argv[2], [], private_parent=sys.argv[3])
+except (m['ArtifactsError'], OSError):
+ sys.exit(0)
+sys.exit(1)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, module_path, str(path), str(self.root)],
+                                capture_output=True, timeout=2)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_fifo_cli_and_metadata_fail_without_waiting_for_writer(self):
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo, 0o755)
+        module_path = str(Path(__file__).parents[1] / "runtime/artifacts.py")
+        script = """import runpy,sys
+m = runpy.run_path(sys.argv[1])
+try:
+ if sys.argv[3] == 'cli':
+  m['Toolchain'](sys.argv[2], [])
+ else:
+  m['_read_file'](sys.argv[2])
+except (m['ArtifactsError'], OSError):
+ sys.exit(0)
+sys.exit(1)
+"""
+        for kind in ("cli", "metadata"):
+            with self.subTest(kind=kind):
+                result = subprocess.run([sys.executable, "-B", "-c", script, module_path, str(fifo), kind],
+                                        capture_output=True, timeout=2)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
 
     def test_unknown_forwarding_is_rejected_without_execution(self):
         marker = self.root / "executed"

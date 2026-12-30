@@ -94,6 +94,8 @@ class Supervisor:
         self.records_started = False
         self.cleanup_confirmed = True
         self.awaiting_publication = False
+        self.gate = None
+        self.approved = False
         self.selector = selectors.DefaultSelector()
         for fd in (0, 1):
             os.set_blocking(fd, False)
@@ -139,7 +141,21 @@ class Supervisor:
     def response(self, seq, result=None, error=None):
         self.send({'type': 'response', 'seq': seq, 'result': result, 'error': error})
 
+    def dispatch_buffer(self, child):
+        # Handling execute or inspect may enter a nested child loop while
+        # complete frames from the same pipe read are still buffered.
+        while len(self.incoming) >= 4:
+            size = struct.unpack('>I', self.incoming[:4])[0]
+            if size < 2 or size > MAX_FRAME:
+                raise ValueError('Invalid control frame length.')
+            if len(self.incoming) < 4 + size:
+                break
+            request = json.loads(self.incoming[4:4 + size])
+            del self.incoming[:4 + size]
+            self.handle(request, child)
+
     def poll_control(self, timeout=0.02, child=None):
+        self.dispatch_buffer(child)
         for key, _ in self.selector.select(timeout):
             if key.data == 'output':
                 try:
@@ -170,15 +186,7 @@ class Supervisor:
                     self.selector.unregister(0)
                     continue
                 self.incoming.extend(data)
-                while len(self.incoming) >= 4:
-                    size = struct.unpack('>I', self.incoming[:4])[0]
-                    if size < 2 or size > MAX_FRAME:
-                        raise ValueError('Invalid control frame length.')
-                    if len(self.incoming) < 4 + size:
-                        break
-                    request = json.loads(self.incoming[4:4 + size])
-                    del self.incoming[:4 + size]
-                    self.handle(request, child)
+                self.dispatch_buffer(child)
             elif child:
                 child(key)
 
@@ -213,6 +221,14 @@ class Supervisor:
                         return
                     self.stdin_queue.extend(raw)
             self.response(seq, {})
+            return
+        if kind in ('launch', 'commit'):
+            if kind != self.gate:
+                self.response(seq, error='Unexpected operation checkpoint.')
+            else:
+                self.approved = data.get('allowed') is True
+                self.gate = None
+                self.response(seq, {})
             return
         if kind == 'publish':
             if not self.awaiting_publication:
@@ -253,7 +269,8 @@ class Supervisor:
                     raise ValueError('The project command was already requested.')
                 self.executed = True
                 result = self.execute(data)
-                self.finished = True
+                # A rejected launch consumed no process or publication rights.
+                self.finished = self.executed = result['status'] != 'retry'
                 self.response(seq, result)
             else:
                 raise ValueError('Unknown control request.')
@@ -474,6 +491,23 @@ class Supervisor:
             if stamp(before) != stamp(after) or stamp(after) != stamp(current) or content != raw:
                 raise ValueError('The project inputs changed.')
 
+    def checkpoint(self, kind):
+        self.poll_control(0, lambda _: None)
+        if self.cancelled:
+            return False
+        self.gate = kind
+        self.approved = False
+        self.send({'type': kind})
+        while self.gate and not self.cancelled:
+            self.poll_control(0.02, lambda _: None)
+        self.poll_control(0, lambda _: None)
+        return self.approved and not self.cancelled
+
+    def may_rename(self):
+        # Check the pipe again after the last destination and content checks.
+        self.poll_control(0, lambda _: None)
+        return not self.cancelled
+
     def execute(self, data):
         self.awaiting_publication = False
         command = data['command']
@@ -484,7 +518,13 @@ class Supervisor:
             raise ValueError('Invalid program arguments.')
         inputs = {name: base64.b64decode(raw, validate=True) for name, raw in data['inputs'].items()}
         self.validate(data)
-        self.check_inputs(inputs)
+        # Auto Save can finish during toolchain validation. Give the host
+        # its revision check even if the old snapshot no longer matches.
+        input_error = None
+        try:
+            self.check_inputs(inputs)
+        except (ValueError, OSError) as error:
+            input_error = error
         generated = os.path.join(self.toolchain.private_directory, 'build-output')
         argv = [self.toolchain.executable, command, 'mognitio.toml']
         if command == 'run' and args:
@@ -493,6 +533,10 @@ class Supervisor:
             if not self.target:
                 raise ValueError('Choose an output before building.')
             argv += ['-o', generated]
+        if not self.checkpoint('launch'):
+            return {'status': 'cancelled' if self.cancelled else 'retry', 'outputComplete': True}
+        if input_error is not None:
+            raise input_error
         outcome = self.run_child(argv, self.root, command)
         rc = outcome['exitCode']
         result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}
@@ -554,14 +598,23 @@ class Supervisor:
                     if not self.cancelled and self.authorized:
                         self.target.revalidate(self.publication_folders if self.publication_folders is not None else data['workspaceFolders'])
                         self.check_inputs(inputs)
-                        self.poll_control(0, lambda _: None)
-                        if not self.cancelled:
-                            result['artifact'] = self.target.publish()
-                            self.send({'type': 'published', 'artifact': result['artifact']})
+                        # The first grant supplies current protected roots. The
+                        # final host check closes the stale-grant window during
+                        # input validation. Revocation remains live up to rename.
+                        if not self.checkpoint('commit'):
+                            self.cancelled = True
+                        else:
+                            artifact = self.target.publish(self.may_rename)
+                            if artifact is not None:
+                                result['artifact'] = artifact
+                                self.send({'type': 'published', 'artifact': result['artifact']})
                 if self.cancelled:
                     result['status'] = 'cancelled'
             except Exception as exc:
-                result.update(status='pending' if type(exc).__name__ == 'PublicationUnknown' else 'failed', error=str(exc))
+                if type(exc).__name__ == 'PublicationUnknown':
+                    result.update(status='pending', error=f'Publication result unknown. Inspect {self.target.path} before retrying.')
+                else:
+                    result.update(status='failed', error=str(exc))
         return result
 
     def close(self):
