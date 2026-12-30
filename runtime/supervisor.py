@@ -86,6 +86,9 @@ class Supervisor:
         self.finished = False
         self.executed = False
         self.publication_folders = None
+        self.observation_pending = False
+        self.cancel_reason = None
+        self.expected_entry = None
         self.shutdown_acknowledged = False
         self.toolchain = None
         self.target = None
@@ -220,15 +223,29 @@ class Supervisor:
                     self.stdin_queue.extend(raw)
             self.response(seq, {})
             return
+        if kind == 'observing':
+            if not isinstance(data.get('pending'), bool):
+                self.cancelled = True
+                self.cancel_reason = 'The pending project observation could not be verified.'
+            else:
+                self.observation_pending = data['pending']
+            self.response(seq, {})
+            return
         if kind == 'protect':
-            # The host can learn about new protected roots after granting
-            # permission. Check them against the pinned destination in order.
-            if not self.finished and not self.cancelled:
+            # Replace the complete set before resolving any old paths. A removed
+            # folder may already have moved or become a dangling link.
+            if not self.finished:
                 try:
-                    self.target.protect(self.root, data['added'], self.publication_folders)
-                    self.publication_folders = self.target.folders
-                except Exception:
+                    folders = data['workspaceFolders']
+                    added = data['added']
+                    if not isinstance(folders, list) or not isinstance(added, list):
+                        raise ValueError('Invalid protected area update.')
+                    self.publication_folders = list(folders)
+                    if self.target is not None:
+                        self.target.protect(self.root, added, folders)
+                except Exception as error:
                     self.cancelled = True
+                    self.cancel_reason = 'The protected area changed or could not be verified: ' + str(error)
             self.response(seq, {})
             return
         if kind in ('launch', 'stage', 'publication', 'commit'):
@@ -277,22 +294,36 @@ class Supervisor:
         except Exception as exc:
             self.response(seq, error=str(exc))
 
+    def check_root(self):
+        try:
+            st = os.stat(self.root)
+            if (st.st_dev, st.st_ino) != (self.root_identity.st_dev, self.root_identity.st_ino):
+                raise ValueError('The project root changed. Select the project again.')
+        except (OSError, ValueError):
+            self.send({'type': 'invalidated', 'reason': 'root'})
+            raise
+
+    def check_entry(self, expected):
+        if expected is None:
+            return
+        fd = os.open(os.path.join(self.root, 'mognitio.toml'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError('Unsafe project manifest.')
+            project = tomllib.load(stream)['project']
+        if any(project.get(k) != v for k, v in expected.items()):
+            self.send({'type': 'invalidated', 'reason': 'entry'})
+            raise ValueError('The project entry changed. Confirm the operation again.')
+
     def validate(self, data):
-        st = os.stat(self.root)
-        if (st.st_dev, st.st_ino) != (self.root_identity.st_dev, self.root_identity.st_ino):
-            raise ValueError('The project root changed. Select the project again.')
+        self.check_root()
         if not self.toolchain:
             raise ValueError('Inspect the CLI before validation.')
         self.toolchain.folders = data['workspaceFolders']
         self.toolchain.revalidate()
         if data.get('expectedEntry'):
-            fd = os.open(os.path.join(self.root, 'mognitio.toml'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, 'rb') as stream:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise ValueError('Unsafe project manifest.')
-                project = tomllib.load(stream)['project']
-            if any(project.get(k) != v for k, v in data['expectedEntry'].items()):
-                raise ValueError('The project entry changed. Confirm the operation again.')
+            self.check_entry(data['expectedEntry'])
+            self.expected_entry = dict(data['expectedEntry'])
         if data.get('output'):
             output = data['output']
             if self.target is None:
@@ -457,6 +488,8 @@ class Supervisor:
                     pipe.close()
 
     def check_inputs(self, inputs):
+        self.check_root()
+        self.check_entry(self.expected_entry)
         expected = set(inputs)
         actual = {'mognitio.toml'}
         source = os.path.join(self.root, 'src')
@@ -509,8 +542,8 @@ class Supervisor:
         while not self.cancelled:
             sequence = self.sequence
             self.poll_control(0, lambda _: None)
-            if self.incoming:
-                # A large workspace update can span several reads.
+            if self.incoming or self.observation_pending:
+                # Wait for complete frames and queued manifest observations.
                 self.poll_control(0.02, lambda _: None)
             elif self.sequence == sequence:
                 break
@@ -525,6 +558,12 @@ class Supervisor:
             raise ValueError('Invalid program arguments.')
         inputs = {name: base64.b64decode(raw, validate=True) for name, raw in data['inputs'].items()}
         self.validate(data)
+        if not data.get('expectedEntry'):
+            try:
+                project = tomllib.loads(inputs['mognitio.toml'].decode('utf-8'))['project']
+                self.expected_entry = {key: project[key] for key in ('name', 'root_namespace')}
+            except (KeyError, ValueError, UnicodeError, TypeError):
+                self.expected_entry = None
         # Auto Save can finish during toolchain validation. Give the host
         # its revision check even if the old snapshot no longer matches.
         input_error = None
@@ -592,6 +631,11 @@ class Supervisor:
             try:
                 if not self.checkpoint('stage') or self.publication_folders is None:
                     result['status'] = 'cancelled'
+                    if self.cancel_reason:
+                        result['error'] = self.cancel_reason
+                    return result
+                if not self.may_write():
+                    result.update(status='cancelled', error=self.cancel_reason)
                     return result
                 self.target.stage(generated, self.publication_folders, self.may_write)
                 while not self.cancelled and not self.target.try_lock():
@@ -599,7 +643,10 @@ class Supervisor:
                 if not self.checkpoint('publication'):
                     self.cancelled = True
                 else:
-                    self.target.revalidate(self.publication_folders)
+                    if not self.may_write():
+                        result.update(status='cancelled', error=self.cancel_reason)
+                        return result
+                    self.target.revalidate(self.publication_folders, self.may_write)
                     self.check_inputs(inputs)
                     if not self.checkpoint('commit'):
                         self.cancelled = True
@@ -610,9 +657,13 @@ class Supervisor:
                             self.send({'type': 'published', 'artifact': result['artifact']})
                 if self.cancelled:
                     result['status'] = 'cancelled'
+                    if self.cancel_reason:
+                        result['error'] = self.cancel_reason
             except Exception as exc:
                 if type(exc).__name__ == 'PublicationUnknown':
                     result.update(status='pending', error=f'Publication result unknown. Inspect {self.target.path} before retrying.')
+                elif self.cancelled:
+                    result.update(status='cancelled', error=self.cancel_reason or str(exc))
                 else:
                     result.update(status='failed', error=str(exc))
         return result

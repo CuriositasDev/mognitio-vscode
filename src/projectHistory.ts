@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
-import {constants, promises as fs} from 'node:fs';
+import {constants, promises as fs, lstatSync} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {entryOf, keyOf, manifest, Project, relativeInput, stamp, type Entry} from './projectContext';
+import {entryOf, keyOf, manifest, Project, relativeInput, sameInputs, stamp, type Entry} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
 function close(fd: FileHandle): void {void fd.close().catch(() => {});}
@@ -67,25 +67,69 @@ export class Candidates {
   }
 }
 
+// Keep disk evidence from project selection through the launch decision.
+// Watcher and editor save events can arrive in either order. A save accounts
+// for one exact file stamp, never for a later write to the same path.
+export class InputReview {
+  private changes = new Map<string,string | undefined>();
+  private multiple = false;
+  private stamps?: Map<string,string>;
+
+  private identity(file: string): string | undefined {
+    try {return stamp(lstatSync(file,{bigint:true}));} catch {return undefined;}
+  }
+  observe(name: string, file: string, removed: boolean): void {
+    const value = removed ? undefined : this.identity(file);
+    if (value && value === this.stamps?.get(name)) return;
+    if (this.changes.has(name) && this.changes.get(name) !== value) this.multiple = true;
+    this.changes.set(name,value);
+  }
+  saved(name: string, file: string): void {
+    const value = this.identity(file);
+    if (!value) return;
+    if (this.changes.get(name) === value) this.changes.delete(name);
+    this.stamps?.set(name,value);
+  }
+  get changed(): boolean {return this.multiple || this.changes.size > 0;}
+  matches(current: Map<string,string>): boolean {
+    return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
+  }
+  reset(current: Map<string,string>): boolean {
+    const changed = !this.matches(current);
+    this.stamps = new Map(current);
+    this.changes.clear();
+    this.multiple = false;
+    return changed;
+  }
+}
+
 export class ProjectState implements vscode.Disposable {
   readonly history = new Candidates();
   readonly subscriptions: vscode.Disposable[] = [];
   private timeline = Promise.resolve();
+  private pending = 0;
+  get observing(): boolean {return this.pending > 0;}
   revision = 0;
   saved?: Set<string>;
+  review?: InputReview;
   disposed = false;
   executing?: {
     stamps: Map<string,string>, changed: boolean,
+    observing?: (pending: boolean) => void,
     manifestChanged?: (entry: Entry | undefined) => void
   };
 
   constructor(readonly project: Project, private directory: FileHandle,
-              private onIdle?: (state: ProjectState) => void) {
+              private onIdle?: (state: ProjectState) => void,
+              readonly lostRoot?: (project: Project) => void) {
     const capture = (doc: vscode.TextDocument, edited: boolean, saved = false) => {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
       if (!name) return;
-      if (saved) this.saved?.add(name);
+      if (saved) {
+        this.saved?.add(name);
+        this.review?.saved(name,doc.uri.fsPath);
+      }
       if (edited) {
         this.revision++;
         if (this.executing) this.executing.changed = true;
@@ -110,6 +154,7 @@ export class ProjectState implements vscode.Disposable {
       if (this.disposed) return;
       const name = relativeInput(project, uri.fsPath);
       if (!name) return;
+      this.review?.observe(name,uri.fsPath,removed);
       if (name === manifest) {
         if (removed) {
           this.history.forget();
@@ -129,12 +174,16 @@ export class ProjectState implements vscode.Disposable {
   }
 
   private enqueue(read: () => string | Promise<string>): void {
+    // Hold outstanding grants from receipt until every earlier observation
+    // has been interpreted, including an entry change followed by a reversal.
+    if (++this.pending === 1) this.executing?.observing?.(true);
     this.timeline = this.timeline.then(async () => {
       const text = await read();
       if (!this.disposed) this.history.observe(text);
     }).catch(() => this.history.forget()).then(() => {
       if (this.disposed) return;
       this.executing?.manifestChanged?.(this.history.entry);
+      if (--this.pending === 0) this.executing?.observing?.(false);
       if (!this.history.retained) this.onIdle?.(this);
     });
   }
@@ -166,9 +215,12 @@ export class ProjectState implements vscode.Disposable {
       const text = current.getText();
       this.enqueue(() => text);
     } else this.disk();
+    await this.settled();
+    if (keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
+  }
+  private async settled(): Promise<void> {
     let pending;
     do {pending = this.timeline; await pending;} while (pending !== this.timeline);
-    if (keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
   }
   dispose(): void {
     if (this.disposed) return;

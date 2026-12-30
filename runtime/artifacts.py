@@ -434,9 +434,20 @@ class OutputTarget:
         finally:
             os.close(fd)
 
-    def revalidate(self, workspace_folders=None):
+    def revalidate(self, workspace_folders=None, refresh=None):
         if workspace_folders is not None:
             self.folders = list(workspace_folders)
+        while True:
+            checked = self.folders
+            try:
+                return self._check_destination()
+            except ArtifactsError:
+                # A removed alias might already be dangling. Retry the entire
+                # check only if the host supplied a different protection set.
+                if not refresh or not refresh() or checked == self.folders:
+                    raise
+
+    def _check_destination(self):
         try:
             resolved = self.path.parent.resolve(strict=True)
             if (resolved != self.parent_real or _id(resolved.stat()) != self.parent or
@@ -469,17 +480,20 @@ class OutputTarget:
     def describe(self):
         return {"path": str(self.path), "parent": self.parent, "existing": self.revalidate()}
 
-    def protect(self, project, added, granted):
+    def protect(self, project, added, folders):
+        # Replace the complete set before resolving any removed aliases.
+        self.folders = list(folders)
         # Resolve each new source root even when its manifest is not usable.
         selected = _resolved(Path(project) / "src")
         for folder in added:
             source = _resolved(_absolute(folder) / "src")
             if _inside(selected, source) or _inside(source, selected):
                 raise ArtifactsError("The project's sources overlap another project")
-        folders = self.folders if granted is None else granted
-        self.revalidate(dict.fromkeys([*folders, *added]))
+        self.revalidate()
 
     def stage(self, generated_path, workspace_folders=None, may_stage=None):
+        if workspace_folders is not None:
+            self.folders = list(workspace_folders)
         if self.stage_fd is not None:
             raise ArtifactsError("An artifact has already been staged")
         source_fd = os.open(generated_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -487,7 +501,10 @@ class OutputTarget:
             before = os.fstat(source_fd)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not before.st_mode & 0o111:
                 raise ArtifactsError("Compiler output must be one executable regular file")
-            self.revalidate(workspace_folders)
+            if may_stage is not None and not may_stage():
+                return
+            # The callback can apply a fresher complete protection set.
+            self.revalidate(refresh=may_stage)
             if may_stage is not None and not may_stage():
                 return
             self.stage_name = ".mognitio-build-" + os.urandom(16).hex()
@@ -572,7 +589,9 @@ class OutputTarget:
     def publish(self, may_rename=None):
         if self.lock_fd is None or self.stage_fd is None:
             raise ArtifactsError("A staged artifact and the publication lock are required")
-        self.revalidate()
+        if may_rename is not None and not may_rename():
+            return None
+        self.revalidate(refresh=may_rename)
         self._check_executable()
         if (_file_identity(self.stage_fd, self.path, self.parent) != self.staged_identity or
                 _mount(self.stage_fd) != self.parent_mount or

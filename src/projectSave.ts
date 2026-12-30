@@ -25,7 +25,8 @@ export function checkLocation(state: ProjectState): void {
     if (realpathSync.native(project.folder) === project.root &&
         keyOf(statSync(project.folder, {bigint:true})) === project.key) return;
   } catch { /* An inaccessible root also breaks continuity. */ }
-  state.history.forget();
+  if (state.lostRoot) state.lostRoot(project);
+  else state.history.forget();
   throw new Error('The selected project changed. Select the project again.');
 }
 
@@ -40,7 +41,7 @@ function checkSaveTarget(state: ProjectState, item: Item, expected: string): voi
 }
 
 function unchanged(state: ProjectState, revision: number, items: Item[]): boolean {
-  if (state.revision !== revision) return false;
+  if (state.revision !== revision || state.review?.changed) return false;
   return dirty(state).every(now => items.some(old =>
     old.name === now.name && old.doc === now.doc && old.version === now.version));
 }
@@ -63,6 +64,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const items = dirty(state);
       let stamps = await listInputs(root);
       guard();
+      if (state.review?.reset(stamps)) changed = true;
       if (items.some(i => !stamps.has(i.name))) throw new Error('An input is missing. Restore it or close the deleted document.');
       if (!unchanged(state, revision, items)) {changed = true; continue;}
       if (items.length || changed) {
@@ -95,7 +97,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
             saved.add(approved.name);
           }
         }
-        if (!sameInputs(stamps,current)) {changed = true; continue confirm;}
+        if ((state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {changed = true; continue confirm;}
         if (!item.doc.isDirty) {saved.add(item.name); continue;}
         checkSaveTarget(state,item,stamps.get(item.name)!);
         // Do not yield between the last document checks and save().
@@ -106,7 +108,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         const after = await listInputs(root);
         if (!after.has(item.name)) throw new Error('The saved input disappeared: ' + item.name);
         stamps.set(item.name, after.get(item.name)!);
-        if (!sameInputs(stamps,after) || !unchanged(state,revision,items) || item.doc.isDirty ||
+        if ((state.review && !state.review.matches(after)) || !sameInputs(stamps,after) || !unchanged(state,revision,items) || item.doc.isDirty ||
             item.doc.isClosed || item.doc.version !== item.version) {
           changed = true; continue confirm;
         }
@@ -120,6 +122,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const inputs = await snapshot(root, latest);
       guard();
       if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
+      if (state.review?.changed) {changed = true; continue;}
       if (!current()) continue;
       return {...inputs,current};
     }

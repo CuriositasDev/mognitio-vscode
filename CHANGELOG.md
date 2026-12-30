@@ -6,8 +6,9 @@
 - Review unsaved inputs, pass literal arguments, stop a running operation and confirm output replacement.
 - Navigate from verified compiler locations and messages in the result terminal to the exact source range.
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
-- Recheck project selection before saving or starting a command. Show auto-saved inputs when asking for confirmation again. Clear previous arguments and replacement candidates when the project root changes.
-- Check protected source areas before staging and publishing a build. Stop if the entry changes or the destination becomes protected. Keep independent builds running when other folders are added or removed.
+- Recheck project and source folder aliases before saving or starting a command. Ask for confirmation again after external input changes and include auto-saved files.
+- Clear previous arguments and replacement candidates when a project root or entry changes, including changes observed by compiler links or the command supervisor.
+- Wait for pending manifest checks before publishing a build. Explain when a source area becomes protected and keep independent builds running when other folders are removed.
 - Recheck compiler links during navigation and reject a replaced source file even when its contents match.
 - Keep cancellation responsive during CLI selection and startup. Distinguish confirmed publication from an unknown build result if the supervisor disconnects.
 - Update minimatch to 11.0.31 in the bundled language client and VSIX packaging tools. Preserve the license notices for its bundled dependencies.
