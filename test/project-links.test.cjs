@@ -477,3 +477,28 @@ for(const when of ['before display','during display','before selection','unchang
   if(moved)assert.match(h.warnings.at(-1),/Run the command again/);
  });
 }
+
+for(const aliasFirst of [true,false])test('navigate to an unchanged canonical editor, aliasFirst='+aliasFirst,async t=>{
+ const h=await harness(t);
+ await h.ready();
+ const link=await h.link(),direct=path.join(h.root,'src','a.mgn'),alias=path.join(h.root,'shortcut.mgn');
+ await fs.symlink(direct,alias);
+ for(const file of aliasFirst?[alias,direct]:[direct,alias]){
+  await h.workspace.openTextDocument({scheme:'file',fsPath:file});
+ }
+ await h.provider.handleTerminalLink(link);
+ assert(h.editor.selection);
+ assert.equal(h.editor.document.uri.fsPath,direct);
+});
+
+test('a direct link cannot mask a matching editor under a directory alias',async t=>{
+ const h=await harness(t,{workspaceAlias:true});
+ await h.ready();
+ const direct=path.join(h.root,'src/a.mgn'),alias=path.join(h.root,'shortcut.mgn');
+ await fs.symlink(direct,alias);
+ await h.workspace.openTextDocument({scheme:'file',fsPath:alias});
+ const existing=await h.workspace.openTextDocument({scheme:'file',fsPath:path.join(h.workspaceRoot,'src/a.mgn')});
+ await h.provider.handleTerminalLink(await h.link());
+ assert(h.editor.selection);
+ assert.equal(h.editor.document,existing);
+});

@@ -332,16 +332,21 @@ export class ProjectLinks implements vscode.Disposable {
     const target = state.targets?.[row.target], root = state.root;
     if (!target || !root) {refuse(); return;}
     try {
+      const record = state.inputs?.find(input => input.name === target.file);
+      if (!record) {refuse(); return;}
       const opened = await this.guarded(state, generation, () => {
-        const existing = vscode.workspace.textDocuments.find(doc => doc.uri.scheme === 'file' &&
-          relativeInput({root,folder:state.workspaceRoot!},doc.uri.fsPath) === target.file);
-        return existing ?? vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, target.file)));
+        const file = path.join(root,target.file);
+        const documents = vscode.workspace.textDocuments;
+        return documents.find(doc => doc.uri.scheme === 'file' && doc.uri.fsPath === file) ??
+          documents.find(doc => doc.uri.scheme === 'file' &&
+            relativeInput({root,folder:state.workspaceRoot!},doc.uri.fsPath) === target.file &&
+            matchesInput(root,target.file,doc.uri.fsPath,record.identity)) ??
+          vscode.workspace.openTextDocument(vscode.Uri.file(file));
       });
       if (!opened) {refuse(); return;}
       const document = await opened.value, version = document.version;
-      const record = state.inputs?.find(input => input.name === target.file);
       const range = new vscode.Range(target.span.start.line, target.span.start.character, target.span.end.line, target.span.end.character);
-      const verify = () => !!record && !document.isClosed && document.uri.scheme === 'file' &&
+      const verify = () => !document.isClosed && document.uri.scheme === 'file' &&
         document.version === version && !this.documentChanged(state,record,document) &&
         digest(document.getText(range)) === target.selectedHash &&
         matchesInput(root,record.name,document.uri.fsPath,record.identity,() => this.manifestUnavailable(state));

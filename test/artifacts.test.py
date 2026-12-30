@@ -187,7 +187,7 @@ class ArtifactsTests(unittest.TestCase):
             (future_workspace / "src").symlink_to(self.root, target_is_directory=True)
             target.revalidate([str(self.workspace), str(future_workspace)])
 
-    def test_retargeted_folder_conflict_can_be_rechecked_after_removal(self):
+    def test_confirmed_conflict_cannot_be_erased_by_a_refresh(self):
         for protected in ("src/output", "mognitio.toml"):
             for replace in (False, True):
                 with self.subTest(protected=protected, replace=replace):
@@ -214,16 +214,40 @@ class ArtifactsTests(unittest.TestCase):
                     with self.assertRaises(a.ArtifactsError) as conflict:
                         target.revalidate(folders)
                     self.assertEqual(getattr(conflict.exception, "workspace_folder", None), str(alias))
-                    with self.assertRaises(a.ArtifactsError):
-                        target.revalidate(folders, lambda: True)
+                    # Simulate a removal queued only after the conflict was seen.
+                    def refresh():
+                        if checked.called:
+                            target.protect(str(self.workspace), [], [str(self.workspace)])
+                        return True
+
+                    with mock.patch.object(target, "_check_destination", wraps=target._check_destination) as checked:
+                        with self.assertRaisesRegex(a.ArtifactsError, "protected workspace"):
+                            target.revalidate(folders, refresh)
+                        checked.assert_called_once()
                     if replace:
                         self.assertEqual(output.read_bytes(), self.generated.read_bytes())
                     else:
                         self.assertFalse(output.exists())
 
+                    # An independent validation with a new approval can succeed.
                     target.revalidate([str(self.workspace)])
                     self.publish(target)
                     self.assertEqual(output.read_bytes(), self.generated.read_bytes())
+
+    def test_removed_unresolved_alias_allows_a_refresh(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root / "absent", target_is_directory=True)
+        target = self.target()
+
+        def remove():
+            if checked.called:
+                target.protect(str(self.workspace), [], [str(self.workspace)])
+            return True
+
+        with mock.patch.object(target, "_check_destination", wraps=target._check_destination) as checked:
+            target.revalidate([str(self.workspace), str(alias)], remove)
+            self.assertEqual(checked.call_count, 2)
+        self.assertEqual(target.folders, [str(self.workspace)])
 
     def test_removed_dangling_folder_is_dropped_before_protection_check(self):
         independent = self.root / "independent"

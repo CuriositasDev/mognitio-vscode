@@ -383,7 +383,11 @@ os.open = test_open
  // The platform parser has separate tests. Keep this fixture independent
  // of the release fields on the machine running the Linux process tests.
  const localFs={...fs,lstatSync:(...args)=>(hooks.lstatSync??fs.lstatSync)(...args),
-  promises:{...fs.promises,async lstat(file,...args){
+  promises:{...fs.promises,async realpath(file,...args){
+  const resolved=await fs.promises.realpath(file,...args);
+  await hooks.resolved?.(file);
+  return resolved;
+ },async lstat(file,...args){
   if(hooks.lstat)return hooks.lstat(file,...args);
   return fs.promises.lstat(file,...args);
  },async readdir(dir,...args){
@@ -1255,7 +1259,7 @@ for(const mode of ['none','empty diagnostics','external change','edit restored']
  });
 }
 
-for(const phase of ['validate','preflight'])for(const removed of [true,false]){
+for(const phase of ['validate','preflight','stage','grant'])for(const removed of [true,false]){
  test('retargeted output alias at '+phase+', removed='+removed,async t=>{
   const h=await commandFixture(t,phase),alias=path.join(h.f.directory,'alias');
   fs.symlinkSync(siblingProject(h,'other-project'),alias);h.addFolder(alias);
@@ -1745,4 +1749,259 @@ for(const phase of ['validate','rename'])test('observed unsafe manifest on a wat
  assert(observed);
  assert.equal(fs.statSync(h.output).ino,original);
  assert(!state.history.retained);
+});
+
+// Keep a confirmed conflict separate from an unresolvable folder.
+// Delay delivery to the host, leaving the actual Python decision intact.
+for(const step of ['validate','execute'])for(const remove of [true,false]){
+ test('output conflict during '+step+', remove='+remove,async t=>{
+  const h=await commandFixture(t,'validate');
+  const alias=path.join(h.f.directory,'secondary'),outputRoot=path.dirname(path.dirname(h.output));
+  fs.copyFileSync(path.join(h.f.root,manifestName),path.join(outputRoot,manifestName));
+  fs.symlinkSync(siblingProject(h,'sibling'),alias);
+  h.addFolder(alias);
+  const state=await priorBuild(h),before=fs.statSync(h.output).ino;
+  const doc=step==='validate'?h.edit(sourceName,'new draft'):undefined;
+  let observed;
+  h.hooks.prompt=(title,action)=>{
+   if(title==='Confirm Build Project'){
+    const supervisor=h.commands.active.get(state.project.key).supervisor;
+    const original=supervisor[step].bind(supervisor);
+    supervisor[step]=async (...args)=>{
+     supervisor[step]=original;
+     retarget(alias,outputRoot);
+     try{
+      const result=await original(...args);
+      observed=result?.error;
+      return result;
+     }catch(error){
+      observed=error.message;
+      throw error;
+     }finally{
+      if(remove)h.removeFolder(1);
+     }
+    };
+   }
+   return action;
+  };
+  await h.commands.run('build');
+  assert.match(observed,/protected workspace input area/i);
+  assert.equal(fs.statSync(h.output).ino,before,'the previous build must remain in place');
+  if(doc)assert(doc.isDirty,'the draft must not be saved after a known conflict');
+ });
+}
+
+// A transient file was present in a real enumeration. No watcher is delivered
+// before the next attempt. The two restart paths must retain that observation.
+for(const trigger of ['folder','auto','neither'])for(const temporary of [true,false]){
+ test('retain enumerated inputs on '+trigger+', temporary='+temporary,async t=>{
+  const h=await commandFixture(t,'validate'),other=siblingProject(h,'independent');
+  await priorBuild(h);
+  const before=fs.statSync(h.output).ino,doc=h.edit(sourceName,'new draft');
+  const file=path.join(h.f.root,temporary?'src/temporary.mgn':sourceName);
+  let observed=false;
+  h.hooks.prompt=(title,action)=>{
+   if(title.startsWith('Project inputs changed'))return;
+   if(title===(trigger==='auto'?'Confirm Build Project':'Save the selected project inputs?')){
+    if(temporary)fs.writeFileSync(file,'temporary');
+    h.hooks.resolved=async name=>{
+     if(name!==file||observed)return;
+     observed=true;
+     if(temporary)fs.unlinkSync(file);
+     if(trigger==='folder')h.addFolder(other);
+     if(trigger==='auto')await doc.save();
+    };
+   }
+   return action;
+  };
+  await h.commands.run('build');
+  assert(observed);
+  assert.equal(fs.statSync(h.output).ino===before,temporary,'replacement after an input change requires consent');
+  assert.equal(h.confirmations.some(m=>m.startsWith('Project inputs changed')),temporary);
+  assert.equal(doc.isDirty,temporary&&trigger!=='auto');
+ });
+}
+
+for(const moved of [true,false])test('draft location at Auto Save, moved='+moved,async t=>{
+ const h=await commandFixture(t,'validate');
+ const alias=path.join(h.f.directory,'shortcut'),nested=path.join(h.f.root,'src','nested');
+ fs.mkdirSync(path.join(nested,'src'),{recursive:true});
+ fs.copyFileSync(path.join(h.f.root,sourceName),path.join(nested,sourceName));
+ fs.symlinkSync(h.f.root,alias);
+ const doc=h.edit(sourceName,'new draft',path.join(alias,sourceName));
+ h.hooks.prompt=async(title,action)=>{
+  if(title==='Confirm Test Project'){
+   if(moved)retarget(alias,nested);
+   await doc.save();
+   h.notify(moved?'src/nested/'+sourceName:sourceName);
+  }
+  if(!title.startsWith('Project inputs changed'))return action;
+ };
+ await h.commands.run('test');
+ const started=path.join(h.f.root,'started');
+ assert.equal(fs.readFileSync(path.join(moved?nested:h.f.root,sourceName),'utf8'),'new draft');
+ if(moved)assert(!fs.existsSync(started),'CLI read the old entry after the draft moved');
+ else assert.equal(fs.readFileSync(started,'utf8'),'new draft');
+});
+
+for(const direct of [true,false])test('deleted directory behind editor alias, direct='+direct,async t=>{
+ const h=await commandFixture(t,'validate');
+ const sub=path.join(h.f.root,'src','sub'),alias=path.join(h.f.directory,'shortcut');
+ fs.mkdirSync(sub);
+ fs.symlinkSync(sub,alias);
+ const file=path.join(sub,'extra.mgn');
+ fs.writeFileSync(file,'original');
+ const doc=h.edit('src/sub/extra.mgn','draft',direct?file:path.join(alias,'extra.mgn'));
+ assert.equal(fs.realpathSync(doc.uri.fsPath),file);
+ fs.unlinkSync(file);
+ fs.rmdirSync(sub);
+ await h.commands.run('test');
+ assert(doc.isDirty);
+ assert(!fs.existsSync(path.join(h.f.root,'started')),'a deleted input still has a draft');
+});
+
+for(const timing of ['before stat','after stat','external change','duplicate']){
+ test('saves during the post-save scan, '+timing,async t=>{
+  const h=await commandFixture(t,'validate'),file=path.join(h.f.root,'src','extra.mgn');
+  fs.writeFileSync(file,'old extra');
+  const first=h.edit(sourceName,'new entry'),second=h.edit('src/extra.mgn','new extra');
+  let seen=false;
+  h.hooks.prompt=(title,action)=>{
+   if(title==='Save the selected project inputs?'){
+    h.hooks.lstat=async (name,...args)=>{
+     const before=await fs.promises.lstat(name,...args);
+     if(first.isDirty||seen||name!==file)return before;
+     seen=true;
+     if(timing==='duplicate'){
+      const alias=path.join(h.f.directory,'shortcut');
+      fs.symlinkSync(h.f.root,alias);
+      h.edit('src/extra.mgn','second draft',path.join(alias,'src','extra.mgn'));
+     }else{
+      await second.save();
+      if(timing==='external change')fs.writeFileSync(file,'external');
+      if(timing==='before stat')return fs.promises.lstat(name,...args);
+     }
+     return before;
+    };
+   }
+   if(!title.startsWith('Project inputs changed'))return action;
+  };
+  await h.commands.run('test');
+  assert(seen);
+  const started=fs.existsSync(path.join(h.f.root,'started'));
+  if(timing==='duplicate'){
+   assert(!started);
+   assert.match(h.errors.join(' '),/duplicate aliases/);
+   assert.match(h.errors.join(' '),/Saved: src\/demo.mgn/);
+   assert.match(h.errors.join(' '),/Unsaved: .*extra.mgn/);
+  }else{
+   assert.equal(started,timing!=='external change');
+   assert.equal(h.confirmations.some(m=>m.startsWith('Project inputs changed')),timing==='external change');
+  }
+ });
+}
+
+// The host rescans every root when a different folder joins the workspace.
+for(const moved of [true,false])test('existing folder at final placement, moved='+moved,async t=>{
+ const h=await commandFixture(t,'rename'),alias=path.join(h.f.directory,'secondary');
+ const outputRoot=path.dirname(path.dirname(h.output)),other=siblingProject(h,'independent');
+ fs.copyFileSync(path.join(h.f.root,manifestName),path.join(outputRoot,manifestName));
+ fs.symlinkSync(siblingProject(h,'sibling'),alias);
+ h.addFolder(alias);
+ await priorBuild(h);
+ const before=fs.statSync(h.output).ino;
+ let conflict;
+ await h.pause('build',()=>{
+  if(moved)retarget(alias,outputRoot);
+  h.addFolder(other);
+  conflict=h.commands.roots.get(alias)?.source===path.dirname(h.output);
+  h.removeFolder(1);
+ });
+ assert.equal(conflict,moved);
+ assert.equal(fs.statSync(h.output).ino===before,moved);
+});
+
+for(const command of ['run','test'])for(const accept of [true,false]){
+ test('observed input survives a workspace rescan, '+command+' accept='+accept,async t=>{
+  const h=await commandFixture(t,'validate'),other=siblingProject(h,'independent');
+  const doc=h.edit(sourceName,'approved'),extra=path.join(h.f.root,'src/extra.mgn');
+  h.hooks.prompt=(title,action)=>{
+   if(title==='Save the selected project inputs?'){
+    fs.writeFileSync(extra,'temporary input');
+    h.hooks.resolved=file=>{
+     if(file!==extra)return;
+     h.hooks.resolved=undefined;
+     fs.unlinkSync(extra);
+     h.addFolder(other);
+    };
+   }
+   if(accept||!title.startsWith('Project inputs changed'))return action;
+  };
+  await h.commands.run(command);
+  assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+  assert.equal(doc.isDirty,!accept);
+  assert.equal(fs.existsSync(path.join(h.f.root,'started')),accept);
+ });
+}
+
+for(const outside of [true,false])test('draft restored after an intervening Auto Save, outside='+outside,async t=>{
+ const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+ const target=outside?siblingProject(h,'independent'):path.join(h.f.root,'src/nested');
+ fs.mkdirSync(path.join(target,'src'),{recursive:true});
+ fs.symlinkSync(h.f.root,alias);
+ const doc=h.edit(sourceName,'new draft',path.join(alias,sourceName));
+ h.hooks.prompt=async(title,action)=>{
+  if(title==='Confirm Test Project'){
+   retarget(alias,target);
+   await doc.save();
+   retarget(alias,h.f.root);
+  }
+  return action;
+ };
+ await h.commands.run('test');
+ assert(!doc.isDirty);
+ assert.equal(fs.readFileSync(path.join(target,sourceName),'utf8'),'new draft');
+ assert.match(h.errors.join(''),/destination changed/);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+for(const part of ['folder','source','manifest'])test('a rescan observes a temporary protected '+part+' without a folder event',async t=>{
+ const h=await commandFixture(t,'rename');
+ const outputRoot=path.dirname(path.dirname(h.output)),other=siblingProject(h,'sibling');
+ const alias=path.join(h.f.directory,'secondary');
+ fs.symlinkSync(other,alias);
+ h.addFolder(alias);
+ await priorBuild(h);
+ const before=fs.statSync(h.output).ino;
+ const entry=part==='folder'?alias:path.join(other,part==='source'?'src':manifestName);
+ const target=part==='folder'?outputRoot:part==='source'?path.dirname(h.output):h.output;
+ await h.pause('build',()=>{
+  fs.renameSync(entry,entry+'.original');
+  fs.symlinkSync(target,entry);
+  h.commands.inspectWorkspace();
+  fs.unlinkSync(entry);
+  fs.renameSync(entry+'.original',entry);
+  h.commands.inspectWorkspace();
+ });
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert.match(h.messages.join(''),/protected/i);
+});
+
+test('a final file check remembers a changed stamp even when the next scan is stable',async t=>{
+ const h=await commandFixture(t,'saveCheck'),draft=h.edit(sourceName,'draft');
+ let observed=false;
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('test',()=>{
+  h.hooks.lstatSync=(file,...args)=>{
+   if(!observed&&file===draft.uri.fsPath){
+    observed=true;
+    return fs.lstatSync(path.join(h.f.root,manifestName),...args);
+   }
+   return fs.lstatSync(file,...args);
+  };
+ });
+ assert(observed);
+ assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+ assert(draft.isDirty);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
 });

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import {realpathSync, statSync} from 'node:fs';
 import {documents, ProjectState, verifiedSave} from './projectHistory';
-import {inspectInputs, keyOf, listInputs, matchesInput, sameInputs, snapshot, type Inputs} from './projectContext';
+import {inspectInputs, keyOf, listInputs, matchesInput, relativeInput, sameInputs, snapshot, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {}
 export function chosen<T>(value: T | undefined): T {
@@ -9,22 +9,29 @@ export function chosen<T>(value: T | undefined): T {
   return value;
 }
 
-function dirty(state: ProjectState, reporting = false) {
+export function dirtyInputs(state: ProjectState) {
   const current = documents(state.project);
   const items = [...current].filter(([,doc]) => doc.isDirty)
     .map(([name,doc]) => ({name,doc,version:doc.version}));
   if (state.review) {
     for (const {name,doc} of items) state.review.track(name,doc);
-    for (const [doc,name] of state.review.drafts) {
-      if (!doc.isDirty || doc.isClosed || current.get(name) === doc) continue;
-      if (!reporting) throw new Error('The save destination changed. Review ' + name + ' before retrying.');
-      items.push({name,doc,version:doc.version});
-    }
+    state.review.checkDrafts(current);
   }
   return items;
 }
 
-type Item = ReturnType<typeof dirty>[number];
+// Reporting must work even when duplicate editor aliases caused the failure.
+function remaining(state: ProjectState): string[] {
+  const names = new Set<string>();
+  for (const doc of vscode.workspace.textDocuments) {
+    if (doc.isClosed || !doc.isDirty || doc.uri.scheme !== 'file') continue;
+    const name = state.review?.drafts.get(doc) ?? relativeInput(state.project,doc.uri.fsPath);
+    if (name) names.add(name);
+  }
+  return [...names];
+}
+
+type Item = ReturnType<typeof dirtyInputs>[number];
 const maxSaveChecks = 4;
 
 // VS Code saves via the original URI, which may go through a workspace alias.
@@ -48,23 +55,23 @@ function checkSaveTarget(state: ProjectState, item: Item, expected: string): voi
   }
 }
 
-async function accountSave(state: ProjectState, item: Item, expected: string): Promise<string | undefined> {
+async function accountSave(state: ProjectState, item: Item): Promise<string | undefined> {
   let text: string | undefined;
   try {text = item.doc.getText();} catch {return;}
   if (typeof text !== 'string') return;
-  return state.review ? state.review.account(item.name,item.doc.uri.fsPath,text,expected) :
+  return state.review ? state.review.account(item.name,item.doc.uri.fsPath,text) :
     verifiedSave(item.doc.uri.fsPath,text,state,item.name);
 }
 
 function unchanged(state: ProjectState, revision: number, items: Item[]): boolean {
-  const current = dirty(state);
+  const current = dirtyInputs(state);
   if (state.revision !== revision || state.review?.changed) return false;
   return current.every(now => items.some(old =>
     old.name === now.name && old.doc === now.doc && old.version === now.version));
 }
 
-function report(saved: Set<string>, pending: Item[]): string {
-  return 'Saved: ' + ([...saved].join(', ') || 'none') + '\nUnsaved: ' + (pending.map(i => i.name).join(', ') || 'none');
+function report(saved: Set<string>, pending: string[]): string {
+  return 'Saved: ' + ([...saved].join(', ') || 'none') + '\nUnsaved: ' + (pending.join(', ') || 'none');
 }
 
 export async function prepareInputs(state: ProjectState, guard: () => void,
@@ -78,10 +85,12 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
     confirm: for (;;) {
       guard();
       const revision = state.revision;
-      const items = dirty(state);
+      const items = dirtyInputs(state);
+      const record = state.review?.beginScan();
       const stamps = await listInputs(root,state.manifestUnavailable);
       await state.review?.settled();
       guard();
+      record?.(stamps);
       // Auto Save may have completed midway through enumeration. Collect
       // the list and stamps together again before resetting the review.
       if (items.some(i => !i.doc.isDirty)) {
@@ -93,7 +102,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       if (!unchanged(state, revision, items)) {changed = true; continue;}
       if (items.length || changed) {
         const action = items.length ? 'Save and Continue' : 'Continue';
-        const detail = [root, report(saved,items),
+        const detail = [root, report(saved,items.map(i => i.name)),
           'Standard VS Code saves can include edits made during a save, including formatting. ' +
           'If inputs change, further saves and execution will wait for confirmation.'].join('\n\n');
         chosen(await vscode.window.showWarningMessage(changed ? 'Project inputs changed. Review before continuing.' :
@@ -111,11 +120,20 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
           if (approved.doc.isDirty || accounted.has(approved.name)) continue;
           if (approved.doc.isClosed || approved.doc.version !== approved.version) return false;
           const expected = current.get(approved.name);
-          if (!expected || await accountSave(state,approved,expected) !== expected) return false;
+          if (!expected) return false;
+          const verified = await accountSave(state,approved);
+          if (!verified) return false;
+          if (verified !== expected) {
+            // The scan can see the pre-save stamp immediately before Auto Save.
+            // Only advance that exact stamp to a verified, still-current write.
+            if (expected !== stamps.get(approved.name) ||
+                !matchesInput(root,approved.name,approved.doc.uri.fsPath,verified,state.manifestUnavailable)) return false;
+            current.set(approved.name,verified);
+          }
           await state.review?.settled();
           guard();
           if (approved.doc.isDirty) return false;
-          stamps.set(approved.name,expected);
+          stamps.set(approved.name,verified);
           accounted.add(approved.name);
           saved.add(approved.name);
         }
@@ -132,13 +150,14 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
           const current = inputs.stamps;
           await state.review?.settled();
           guard();
-          if (valid && !valid()) continue;
+          // Compare the completed enumeration even if workspace validation expired.
           if (!await accountClean(current)) {changed = true; continue confirm;}
           if (!item.doc.isDirty) continue nextItem;
           if (!valid?.()) continue;
           const grant = await validate(false);
           guard();
-          if (!inputs.current() || items.some(i => !i.doc.isDirty && !accounted.has(i.name))) continue;
+          if (!inputs.current((name,value) => state.review?.record(name,value)) ||
+              items.some(i => !i.doc.isDirty && !accounted.has(i.name))) continue;
           if (!stillApproved() || (state.review && !state.review.matches(current))) {changed = true; continue confirm;}
           checkSaveTarget(state,item,stamps.get(item.name)!);
           guard();
@@ -156,20 +175,20 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const current = await validate(true);
       await state.review?.settled();
       guard();
-      if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
+      if (state.revision !== revision || dirtyInputs(state).length) {changed = true; continue;}
       const latest = await listInputs(root,state.manifestUnavailable);
       await state.review?.settled();
       guard();
       if (!sameInputs(stamps,latest)) {changed = true; continue;}
       const inputs = await snapshot(root,latest,state);
       guard();
-      if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
+      if (state.revision !== revision || dirtyInputs(state).length) {changed = true; continue;}
       if (state.review?.changed) {changed = true; continue;}
       if (!current()) continue;
       return {...inputs,current};
     }
   } catch (e) {
     if (e instanceof Cancelled && !saved.size) throw e;
-    throw new Error((e instanceof Cancelled ? 'Operation cancelled.' : String(e)) + '\n' + report(saved,dirty(state,true)));
+    throw new Error((e instanceof Cancelled ? 'Operation cancelled.' : String(e)) + '\n' + report(saved,remaining(state)));
   }
 }

@@ -15,7 +15,7 @@ import { compatibleVersion, selectedClientCapabilities, contains } from './polic
 import { guardedTransports } from './transport';
 import { DiagnosticGate } from './diagnostics';
 import { ManifestBaseline, ManifestDiagnostics } from './manifest';
-import type { ManifestObserver } from './projectContext';
+import { stamp, type ManifestObserver } from './projectContext';
 
 const execute = promisify(execFile);
 class Client extends LanguageClient {
@@ -178,18 +178,26 @@ export class Session {
   }
   private async readManifest(folder: string, capture: boolean) {
     try {
-      const file = await fs.open(path.join(folder, 'mognitio.toml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const manifest = path.join(folder, 'mognitio.toml');
+      const file = await fs.open(manifest, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        const stat = await file.stat();
-        if (!stat.isFile()) return undefined;
-        const unusable = stat.nlink !== 1;
+        const stat = await file.stat({bigint:true});
+        if (!stat.isFile() || stat.nlink === 0n) return undefined;
+        const unusable = stat.nlink !== 1n;
         if (stat.size > 4 * 1024 * 1024) return {skipped:true, unusable};
         const hash = createHash('sha256'), buffer = new Uint8Array(64 * 1024);
         const chunks: Buffer[] | undefined = capture && !unusable ? [] : undefined;
         let total = 0;
         while (true) {
           const {bytesRead} = await file.read(buffer, 0, buffer.length, null);
-          if (!bytesRead) return {hash:hash.digest('hex'), text:chunks && Buffer.concat(chunks).toString('utf8'), unusable};
+          if (!bytesRead) {
+            // The descriptor may outlive its directory entry, even with surviving
+            // hard links. Hash only a stable file still named by this manifest.
+            const after = await file.stat({bigint:true});
+            const entry = await fs.lstat(manifest, {bigint:true});
+            if (!entry.isFile() || stamp(stat) !== stamp(after) || stamp(after) !== stamp(entry)) return undefined;
+            return {hash:hash.digest('hex'), text:chunks && Buffer.concat(chunks).toString('utf8'), unusable};
+          }
           total += bytesRead;
           if (total > 4 * 1024 * 1024) return {skipped:true, unusable};
           const chunk = buffer.subarray(0, bytesRead);

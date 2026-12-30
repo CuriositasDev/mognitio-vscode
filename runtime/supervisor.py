@@ -252,7 +252,7 @@ class Supervisor:
                         self.protection_pending = True
                 except Exception as error:
                     self.cancelled = True
-                    self.cancel_reason = 'The protected area changed or could not be verified: ' + str(error)
+                    self.cancel_reason = self.cancel_reason or 'The protected area changed or could not be verified: ' + str(error)
             self.response(seq, {})
             return
         if kind in ('launch', 'stage', 'publication', 'commit'):
@@ -301,7 +301,7 @@ class Supervisor:
             else:
                 raise ValueError('Unknown control request.')
         except Exception as exc:
-            folder = getattr(exc, 'workspace_folder', None)
+            folder = getattr(exc, 'retry_folder', None)
             if kind == 'validate' and folder is not None:
                 self.send({'type': 'response', 'seq': seq, 'error': str(exc), 'workspaceFolder': folder})
             else:
@@ -350,6 +350,17 @@ class Supervisor:
             self.send({'type': 'invalidated', 'reason': 'entry'})
             raise ValueError('The project entry changed. Confirm the operation again.')
 
+    def drain_updates(self, wait_for_observations=False):
+        # A read may contain several updates or the start of another frame.
+        # Process them in order before consulting the current workspace paths.
+        while not self.cancelled:
+            sequence = self.sequence
+            self.poll_control(0, lambda _: None)
+            if self.incoming or (wait_for_observations and self.observation_pending):
+                self.poll_control(0.02, lambda _: None)
+            elif self.sequence == sequence:
+                break
+
     def validate(self, data):
         self.check_root()
         if not self.toolchain:
@@ -361,17 +372,26 @@ class Supervisor:
             self.expected_entry = dict(data['expectedEntry'])
         if data.get('output'):
             output = data['output']
+            # A removal queued after this request supersedes the old folder
+            # list. It cannot retract a conflict already observed.
+            folders = data['workspaceFolders']
+            if self.target is not None:
+                self.publication_folders = folders
+                self.drain_updates()
+                if self.cancelled:
+                    raise ValueError(self.cancel_reason or 'The operation was cancelled.')
+                folders = self.publication_folders
             # Comparing a selection must not resolve or revalidate the old
             # destination. It may no longer exist or be available for creation.
             if self.target is None or str(self.target.path) != output['path'] or self.target.previous != output.get('previous'):
                 if self.target is not None and self.executed:
                     raise ValueError('The selected output changed during execution.')
-                replacement = OutputTarget(output['path'], data['workspaceFolders'],
+                replacement = OutputTarget(output['path'], folders,
                     [os.path.join(self.root, name) for name in data.get('inputs', {})], output.get('previous'))
                 if self.target is not None:
                     self.target.close()
                 self.target = replacement
-            self.target.revalidate(data['workspaceFolders'])
+            self.target.revalidate(folders)
 
     def run_child(self, argv, cwd, phase, deadline=None, capture=CAPTURE):
         if self.cancelled:
@@ -575,28 +595,22 @@ class Supervisor:
     def may_write(self):
         # Check for revocation after the filesystem checks, just before
         # creating the staging directory or renaming the completed artifact.
-        problem = None
         while not self.cancelled:
-            sequence = self.sequence
-            self.poll_control(0, lambda _: None)
-            if self.incoming or self.observation_pending:
-                # Wait for complete frames and queued manifest observations.
-                self.poll_control(0.02, lambda _: None)
-            elif self.sequence == sequence:
-                if not self.protection_pending:
-                    if problem:
-                        self.cancelled = True
-                        self.cancel_reason = problem
-                    break
-                # Validate the latest complete set once the pipe is drained.
-                # Poll again before committing a failure, since an alias may
-                # have disappeared while the check itself was running.
-                self.protection_pending = False
-                try:
-                    self.target.revalidate(self.publication_folders)
-                    problem = None
-                except Exception as error:
-                    problem = 'The protected area changed or could not be verified: ' + str(error)
+            self.drain_updates(wait_for_observations=True)
+            if self.cancelled or not self.protection_pending:
+                break
+            self.protection_pending = False
+            try:
+                self.target.revalidate(self.publication_folders)
+            except Exception as error:
+                folder = getattr(error, 'retry_folder', None)
+                if folder is not None:
+                    # The unresolved alias may have left during the lookup.
+                    self.drain_updates()
+                    if folder not in self.publication_folders:
+                        continue
+                self.cancelled = True
+                self.cancel_reason = self.cancel_reason or 'The protected area changed or could not be verified: ' + str(error)
         return not self.cancelled
 
     def execute(self, data):
@@ -612,7 +626,7 @@ class Supervisor:
         except ValueError as error:
             # No child has started. Let the host decide whether the failed
             # folder is still in the workspace before allowing another attempt.
-            folder = getattr(error, 'workspace_folder', None)
+            folder = getattr(error, 'retry_folder', None)
             if folder is None:
                 raise
             return {'status': 'retry', 'workspaceFolder': folder, 'error': str(error), 'outputComplete': True}

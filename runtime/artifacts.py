@@ -35,6 +35,14 @@ class ArtifactsError(ValueError):
     """A required filesystem or distribution condition could not be verified."""
 
 
+class WorkspaceResolutionError(ArtifactsError):
+    """Only a failed lookup can become irrelevant after folder removal."""
+
+    def __init__(self, folder, cause):
+        super().__init__(f"Cannot resolve workspace folder {folder}: {cause}")
+        self.retry_folder = folder
+
+
 class PublicationUnknown(ArtifactsError):
     """The final rename occurred but its visible result could not be confirmed."""
 
@@ -87,9 +95,8 @@ def _inside(path, root):
     return path == root or root in path.parents
 
 
-def _workspace_failure(folder, message):
-    # Only the host knows whether the failing folder is still in the workspace.
-    failure = ArtifactsError(message)
+def _protected_output(folder):
+    failure = ArtifactsError("Output is inside a protected workspace input area")
     failure.workspace_folder = folder
     return failure
 
@@ -98,7 +105,7 @@ def _workspace_path(folder, path):
     try:
         return _resolved(path)
     except (ArtifactsError, OSError, RuntimeError) as error:
-        raise _workspace_failure(folder, f"Cannot resolve workspace folder {folder}: {error}") from error
+        raise WorkspaceResolutionError(folder, error) from error
 
 
 def _workspace_contains(path, folders):
@@ -451,14 +458,17 @@ class OutputTarget:
     def revalidate(self, workspace_folders=None, refresh=None):
         if workspace_folders is not None:
             self.folders = list(workspace_folders)
+            # A removal may already be queued when this list arrives. Apply
+            # it before looking up any alias, never after a positive conflict.
+            if refresh and not refresh():
+                raise ArtifactsError("Output validation was cancelled")
         while True:
-            checked = self.folders
             try:
-                return self._check_destination(checked)
-            except ArtifactsError:
-                # A removed alias might already be dangling. Retry the entire
-                # check only if the host supplied a different protection set.
-                if not refresh or not refresh() or checked == self.folders:
+                return self._check_destination(self.folders)
+            except WorkspaceResolutionError as error:
+                # A positive conflict or a changed artifact ends this check.
+                # Only the removal of the unresolved folder allows a retry.
+                if not refresh or not refresh() or error.retry_folder in self.folders:
                     raise
 
     def _check_destination(self, folders, captured=()):
@@ -473,17 +483,17 @@ class OutputTarget:
                 root = _absolute(folder)
                 source = root / "src"
                 if source.exists() and _id_key(source.stat()) in ancestors:
-                    raise _workspace_failure(folder, "Output is inside a protected workspace input area")
+                    raise _protected_output(folder)
                 for protected in (source, root / "mognitio.toml"):
                     if _inside(self.path, protected) or _inside(output_real, _workspace_path(folder, protected)):
-                        raise _workspace_failure(folder, "Output is inside a protected workspace input area")
+                        raise _protected_output(folder)
             for snapshot in captured:
                 folder, root, source, manifest, source_key = snapshot
                 protected = (folder / "src", folder / "mognitio.toml",
                              root / "src", root / "mognitio.toml", source, manifest)
                 if (source_key in ancestors or any(
                         _inside(output, area) for output in (self.path, output_real) for area in protected)):
-                    raise _workspace_failure(str(folder), "Output is inside a protected workspace input area")
+                    raise _protected_output(str(folder))
             existing = self._existing()
             if self.previous is None:
                 if existing is not None:
@@ -505,7 +515,7 @@ class OutputTarget:
         self.folders = list(folders)
         if not added:
             return
-        # Additions outlive removal from the live set. Consume host-captured
+        # Observations outlive removal from the live set. Consume host-captured
         # paths and identities without resolving an alias that may have changed.
         captured = []
         for snapshot in added:

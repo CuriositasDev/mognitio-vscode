@@ -24,7 +24,7 @@ const uri = value => {
     fsPath:fileURLToPath(parsed), toString:() => parsed.href};
 };
 
-async function fixture(t,manifestFor) {
+async function fixture(t,manifestFor,onOpen) {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mognitio-session-'));
   const manifest = path.join(directory, 'mognitio.toml');
   await fs.promises.writeFile(manifest, 'invalid A');
@@ -35,6 +35,7 @@ async function fixture(t,manifestFor) {
   const holds = new Map();
   const mockFs = {...fs, promises:{...fs.promises, open:async (...args) => {
     const file = await fs.promises.open(...args);
+    if (onOpen) await onOpen(manifest,file);
     const close = file.close.bind(file);
     file.close = async () => {
       await close();
@@ -338,5 +339,72 @@ for (const observed of [false, true]) {
         assert.equal(result.text,undefined);
       }
     }
+  });
+}
+
+for (const mode of ['replace','delete','hardlink','unchanged']) {
+  test('restore diagnostics after opening the manifest, '+mode, async t => {
+    let armed = false, links;
+    const f = await fixture(t,undefined,async (manifest,file) => {
+      if (!armed) return;
+      armed = false;
+      if (mode === 'replace') {
+        await fs.promises.writeFile(manifest+'.tmp','valid B');
+        await fs.promises.rename(manifest+'.tmp',manifest);
+      }
+      if (mode === 'delete') await fs.promises.unlink(manifest);
+      if (mode === 'hardlink') await fs.promises.link(manifest,manifest+'.bak');
+      links = (await file.stat()).nlink;
+    });
+    await f.publish([{message:'invalid A'}]);
+    assert.equal(f.shown.at(-1).length,1);
+    f.document.isDirty = true;
+    await f.session.restoreManifest(f.manifestUri);
+    assert.deepEqual(f.shown.at(-1),[]);
+    armed = true;
+    f.document.isDirty = false;
+    await f.session.restoreManifest(f.manifestUri);
+    assert.equal(links,mode === 'hardlink' ? 2 : mode === 'unchanged' ? 1 : 0);
+    assert.deepEqual(f.shown.at(-1),links ? [{message:'invalid A'}] : []);
+  });
+}
+
+for (const mode of ['replace-linked','replace-during-read','change-during-read']) {
+  test('restore rejects an obsolete or unstable manifest: ' + mode, async t => {
+    let armed = false;
+    const f = await fixture(t,undefined,async (manifest,file) => {
+      if (!armed) return;
+      armed = false;
+      const replace = async () => {
+        await fs.promises.writeFile(manifest+'.tmp','valid B');
+        await fs.promises.rename(manifest+'.tmp',manifest);
+      };
+      if (mode === 'replace-linked') {
+        await fs.promises.link(manifest,manifest+'.bak');
+        await replace();
+        assert.equal((await file.stat()).nlink,1);
+      } else {
+        const read = file.read.bind(file);
+        let changed = false;
+        file.read = async (...args) => {
+          const result = await read(...args);
+          if (!changed && result.bytesRead) {
+            changed = true;
+            if (mode === 'replace-during-read') await replace();
+            else await fs.promises.writeFile(manifest,'valid B!!');
+          }
+          return result;
+        };
+      }
+    });
+    await f.publish([{message:'invalid A'}]);
+    assert.deepEqual(f.shown.at(-1),[{message:'invalid A'}]);
+    f.document.isDirty = true;
+    await f.session.restoreManifest(f.manifestUri);
+    armed = true;
+    f.document.isDirty = false;
+    await f.session.restoreManifest(f.manifestUri);
+    assert.deepEqual(f.shown.at(-1),[]);
+    assert.equal(f.session.cache.has(f.manifestUri.toString()),false);
   });
 }

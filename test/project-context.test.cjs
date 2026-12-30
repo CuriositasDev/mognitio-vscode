@@ -469,8 +469,8 @@ test('notification evidence is reused without rereading an already verified edit
   const review=new api.InputReview();review.reset(await api.listInputs(f.root));await fs.writeFile(file,'editor saved');
   const expected=await review.saved('src/example.mgn',file,'editor saved');
   assert(expected);assert.equal(reads,1);
-  assert.equal(await review.account('src/example.mgn',file,'editor saved',expected),expected);assert.equal(reads,1);
-  assert.equal(await review.account('src/example.mgn',file,'different editor snapshot',expected),undefined);assert.equal(reads,2);
+  assert.equal(await review.account('src/example.mgn',file,'editor saved'),expected);assert.equal(reads,1);
+  assert.equal(await review.account('src/example.mgn',file,'different editor snapshot'),undefined);assert.equal(reads,2);
 });
 test('pending asynchronous save evidence is exposed as changed until its bytes are verified',async t=>{
   const f=await fixture(t,['src/example.mgn']),file=f.docs[0].uri.fsPath,base=require('node:fs');
@@ -526,3 +526,11 @@ for(const order of ['notified','delayed','watcher first','external rewrite','edi
     assert.equal(snapshot.files.get(name).toString(),order==='external rewrite'?'external':'after1');
   });
 }
+
+test('a dangling chain of relative directory links retains the deleted draft name',async t=>{
+  const {root,api,state}=await fixture(t,[]);
+  await fs.symlink('src/removed',path.join(root,'first'));
+  await fs.symlink('first',path.join(root,'second'));
+  assert.equal(api.relativeInput(state.project,path.join(root,'second/nested/file.mgn')),'src/removed/nested/file.mgn');
+  assert.equal(api.relativeInput(state.project,path.join(root,'second/notes.txt')),undefined);
+});
