@@ -191,6 +191,8 @@ export class ProjectOperation {
       beforeLaunch: () => {
         this.check(approval);
         checkLocation(state);
+        // A pending check blocks launch, but may complete without finding a change.
+        if (review.checking) return false;
         inputsChanged = review.changed || tracking.changed || state.revision !== prepared || dirtyInputs(state).length > 0;
         const allowed = snapshot.current() && !inputsChanged;
         publishing = allowed && !!output;

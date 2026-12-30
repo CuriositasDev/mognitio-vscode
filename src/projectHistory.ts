@@ -185,14 +185,30 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       if (!subtree && error instanceof InputsChanged) review?.interrupted(error);
       else review?.record((subtree ?? 'src') + path.sep);
       return true;
-    }).then(changed => {
+    });
+    this.trackSources(scan);
+  }
+
+  // A file can be replaced after a diagnostic listing, even during the read.
+  observeRead(name: string, read: Promise<{identity: string}>): void {
+    const {review,executing} = this;
+    if (name === manifest || (!review && !executing)) return;
+    this.trackSources(read.then(input => input.identity, () => undefined).then(value => {
+      review?.read(name,value);
+      return !value || (!!executing && executing.stamps.get(name) !== value);
+    }));
+  }
+
+  private trackSources(result: Promise<boolean>): void {
+    const {executing} = this;
+    const observation = result.then(changed => {
       if (changed && executing && executing === this.executing) {
         executing.changed = true;
         executing.diskChanged?.();
       }
     });
-    review?.waitFor(scan);
-    this.track(scan);
+    this.review?.waitFor(observation);
+    this.track(observation);
   }
 
   beginReview() {

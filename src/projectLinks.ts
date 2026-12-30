@@ -106,7 +106,13 @@ export class ProjectLinks implements vscode.Disposable {
       manifestUnavailable:() => this.manifestUnavailable(state)};
   }
 
-  private async readInput(state: Result, root: string, name: string): Promise<Input> {
+  private readInput(state: Result, root: string, name: string): Promise<Input> {
+    const read = this.loadInput(state,root,name);
+    this.observer(state)?.observeRead(name,read);
+    return read;
+  }
+
+  private async loadInput(state: Result, root: string, name: string): Promise<Input> {
     const parts = name.split('/');
     let current = root;
     for (const part of parts.slice(0,-1)) {

@@ -936,9 +936,8 @@ for(const mode of ['watcher','save','silent','first build','late','draft','uncha
    assert.equal(fs.statSync(h.output).ino,before);
    assert(state.history.previous(h.output));
   }else assert(!fs.existsSync(h.output));
-  // The host can deny staging immediately. A silent change is caught by
-  // the supervisor during the final comparison, after staging.
-  assert.equal(fs.existsSync(h.staged),mode==='silent'||mode==='late');
+  // Native write notifications stop staging even if the editor is silent.
+  assert.equal(fs.existsSync(h.staged),mode==='late');
   assert.match(h.messages.join(''),/cancelled.*Exit code 0.*inputs changed.*not published/i);
   assert.doesNotMatch(h.messages.join(''),/Built |failed/);
  });
@@ -2030,16 +2029,161 @@ for(const phase of ['saveCheck','build'])test('delayed note notification, '+phas
  assert(!h.confirmations.some(title=>title.startsWith('Project inputs changed')));
 });
 
-test('already listed input in a replaced directory is modified',async t=>{
+// Hold the first native subscription until the CLI has read and lost a file.
+// The post-registration listing alone will see an empty directory.
+for(const phase of ['queued','registering'])test('watch handoff covers a transient input, '+phase,async t=>{
+ const name='src/generated/helper.mgn',h=await commandFixture(t,'consume',name);
+ const state=await priorBuild(h),before=fs.statSync(h.output).ino;
+ const script=path.join(h.f.directory,'runtime/supervisor.py');
+ const marker=path.join(h.f.root,'subscribing');
+ const queued=phase==='queued';
+ if(queued){
+  // Traverse the new directory as mgn does, while its creation is still queued.
+  const cli=path.join(h.f.directory,'cli');
+  fs.writeFileSync(cli,fs.readFileSync(cli,'utf8').replace('data = open(', "os.listdir('src/generated');data = open("));
+ }
+ const point=queued?'offset = 0':'wd = self.libc.inotify_add_watch(';
+ const code=fs.readFileSync(script,'utf8');
+ assert(code.includes(point));
+ fs.writeFileSync(script,code.replace(point,[
+  queued?"if os.path.isdir(os.path.join(self.root,'src/generated')) and not os.path.exists(os.path.join(self.root,'consumed')):":"if path.endswith('/generated'):",
+  "    gate = os.path.join(self.root,'subscribing')",
+  "    open(gate,'w').close()",
+  "    until = time.monotonic() + 4",
+  "    while os.path.exists(gate) and time.monotonic()<until: time.sleep(.005)",point
+ ].join('\n        ')));
+ h.messages.length=0;
+ await h.pause('build',async()=>{
+  const file=path.join(h.f.root,name);
+  fs.mkdirSync(path.dirname(file));
+  for(let i=0;i<300&&!fs.existsSync(marker);i++)await wait(5);
+  assert(fs.existsSync(marker));
+  fs.writeFileSync(file,'intermediate');
+  await consumeIntermediate(h);
+  fs.unlinkSync(file);
+  fs.unlinkSync(marker);
+ });
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert(state.history.previous(h.output));
+ assert.match(h.messages.join(''),/cancelled.*inputs changed/i);
+});
+
+for(const phase of ['launch','approved','rename'])for(const kind of ['source','manifest','entry','other']){
+ test('source event at '+phase+', '+kind,async t=>{
+  const h=await commandFixture(t,phase),state=await priorBuild(h),before=fs.statSync(h.output).ino;
+  const file=path.join(h.f.root,kind==='source'?sourceName:kind==='other'?'notes.mgn':manifestName);
+  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+  h.messages.length=0;
+  await h.pause('build',()=>{
+   if(kind==='manifest'){
+    fs.writeFileSync(file+'.new',fs.readFileSync(file,'utf8')+'# changed\n');
+    fs.renameSync(file+'.new',file);
+   }else if(kind==='entry')fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('Demo','Other'));
+   else fs.writeFileSync(file,'changed');
+  },kind==='entry'?/changed|cancelled/i:undefined);
+  assert.equal(fs.statSync(h.output).ino===before,kind!=='other');
+  assert.equal(!!state.history.previous(h.output),kind!=='entry');
+  if(kind==='other')assert.match(h.messages.join(''),/Built /);
+  else if(phase==='rename')assert.doesNotMatch(h.messages.join(''),/Built /);
+  else if(kind!=='entry'){
+   assert.match(h.details.at(-1),/Modified: (src\/demo.mgn|mognitio.toml)/);
+   assert.doesNotMatch(h.messages.join(''),/Exit code/);
+  }
+ });
+}
+
+for(const timing of ['initial','read','unchanged'])test('diagnostic evidence reaches save review, '+timing,async t=>{
+ const h=await commandFixture(t,'saveCheck'),state=await priorBuild(h),root=h.f.root;
+ const draft=h.edit(sourceName,h.f.inputs.get(sourceName).toString());
+ const link=await diagnosticLink(h,state,root),src=path.join(root,'src'),away=src+'.away';
+ let seen=false;
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ const click=()=>h.hooks.provider.handleTerminalLink(link);
+ if(timing==='initial'){
+  h.hooks.enumerate=async dir=>{
+   if(dir!==src)return;
+   h.hooks.enumerate=undefined;
+   const file=path.join(src,'transient.mgn');
+   fs.writeFileSync(file,'intermediate');
+   await click();
+   fs.unlinkSync(file);
+   seen=true;
+  };
+  await h.commands.run('test');
+ }else await h.pause('test',async()=>{
+  h.hooks.afterRead=file=>{
+   if(path.basename(file)!==manifestName)return;
+   h.hooks.afterRead=undefined;
+   seen=true;
+   if(timing==='read'){
+    fs.renameSync(src,away);fs.mkdirSync(src);
+    fs.writeFileSync(path.join(root,sourceName),'intermediate');
+   }
+  };
+  await click();
+  if(timing==='read'){
+   fs.renameSync(src,src+'.intermediate');
+   fs.renameSync(away,src);
+  }
+ });
+ assert(seen);
+ assert.equal(draft.isDirty,timing!=='unchanged');
+ assert.equal(fs.existsSync(path.join(root,'started')),timing==='unchanged');
+ if(draft.isDirty)assert.match(h.details.at(-1),/src\/(transient|demo)\.mgn/);
+});
+
+for(const phase of ['saveCheck','build'])test('detached directory stops reporting children, '+phase,async t=>{
+ const h=await commandFixture(t,phase),state=await priorBuild(h);
+ if(phase==='saveCheck')h.edit(sourceName,h.f.inputs.get(sourceName).toString());
+ const dir=path.join(h.f.root,'src/generated'),outside=path.join(h.f.directory,'outside');
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ h.messages.length=0;
+ await h.pause('build',async()=>{
+  fs.mkdirSync(path.join(dir,'nested'),{recursive:true});
+  h.hooks.created('src/generated',h.f.root);
+  await state.settled();
+  await wait(40);
+  fs.renameSync(dir,outside);
+  fs.writeFileSync(path.join(outside,'nested/helper.mgn'),'unrelated');
+  await wait(30);
+ });
+ assert(!h.confirmations.some(title=>title.startsWith('Project inputs changed')));
+ assert.match(h.messages.join(''),/Built /);
+});
+
+test('unsettled diagnostic check does not produce an empty review',async t=>{
+ const h=await commandFixture(t,'launch'),state=await priorBuild(h);
+ await diagnosticLink(h,state,h.f.root);
+ let release;
+ const blocked=new Promise(resolve=>{release=resolve;});
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('test',async()=>{
+  let pending=false;
+  h.hooks.enumerate=async()=>{
+   h.hooks.enumerate=undefined;
+   pending=true;
+   await blocked;
+  };
+  h.notify('src/notes.txt');
+  for(let i=0;i<100&&!pending;i++)await wait(5);
+  assert(pending);
+  setTimeout(release,80);
+ });
+ assert(!h.confirmations.some(title=>title.startsWith('Project inputs changed')));
+ assert(fs.existsSync(path.join(h.f.root,'started')));
+});
+
+for(const hook of ['enumerate','resolved'])test('already listed input in a replaced directory is modified, '+hook,async t=>{
  const h=await commandFixture(t,'validate'),dir=sourceLibrary(h);
  fs.mkdirSync(path.join(dir,'z'));
- h.hooks.enumerate=name=>{
-  if(name!==path.join(dir,'z'))return;
-  h.hooks.enumerate=undefined;
+ h.hooks[hook]=async name=>{
+  if(name!==path.join(dir,hook==='enumerate'?'z':'helper.mgn'))return;
+  h.hooks[hook]=undefined;
   fs.renameSync(dir,path.join(h.f.directory,'old'));
   fs.mkdirSync(path.join(dir,'z'),{recursive:true});
   fs.writeFileSync(path.join(dir,'helper.mgn'),'replacement');
   h.hooks.created('src/lib',h.f.root);
+  await [...h.commands.states.values()][0].settled();
  };
  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
  await h.commands.run('test');
