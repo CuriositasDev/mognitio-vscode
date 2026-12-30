@@ -2,12 +2,12 @@ import * as vscode from 'vscode';
 import {randomUUID} from 'node:crypto';
 import {constants, promises as fs} from 'node:fs';
 import {unsupportedEnvironment} from './policy';
-import {discover, keyOf, listInputs, Project, resolveFolder, sameInputs, ubuntu} from './projectContext';
+import {discover, type Exclusion, keyOf, listInputs, Project, resolveFolder, sameInputs, ubuntu} from './projectContext';
 import {documents, InputReview, ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
 import {Cancelled, checkLocation, prepareInputs} from './projectSave';
-import {ProjectSupervisor, ProjectCommand, SupervisorValidation} from './projectSupervisor';
+import {ProjectSupervisor, ProjectCommand, SupervisorValidation, WorkspaceFolderError} from './projectSupervisor';
 import {ProjectTerminal} from './projectTerminal';
 
 function checkEnvironment(): void {
@@ -27,7 +27,7 @@ function configuredPath(): string {
 }
 type Task = {
   command: ProjectCommand, project: Project, source: vscode.CancellationTokenSource,
-  supervisor?: ProjectSupervisor, cancel: () => void, publishing?: boolean
+  supervisor?: ProjectSupervisor, cancel: () => void, publishing?: boolean, failure?: string
 };
 
 export class ProjectCommands {
@@ -71,18 +71,34 @@ export class ProjectCommands {
     return current;
   };
 
+  private excluded = ({project,message}: Exclusion): void => {
+    this.lostRoot(project,message);
+  };
+
   // Root evidence from any component ends the same membership. Never
   // revoke a newer project that happens to reuse an old display path.
-  private lostRoot = ({root,folder,key}: Pick<Project,'root'|'folder'|'key'>): void => {
+  private lostRoot = ({root,folder,key}: Pick<Project,'root'|'folder'|'key'>, failure?: string): void => {
     const matches = (p: Project) => p.folder === folder && p.root === root;
     const prior = this.roots.get(folder);
     if (prior?.key === key && matches(prior)) this.roots.delete(folder);
     const task = this.active.get(key);
-    if (task && matches(task.project)) task.cancel();
+    if (task && matches(task.project)) {
+      task.failure ??= failure;
+      task.cancel();
+    }
     const state = this.states.get(key);
     if (state && matches(state.project)) this.drop(state);
     this.links?.invalidate(root,folder,key);
   };
+
+  inspectWorkspace(paths = folders()) {
+    return discover(paths,this.inspectFolder,this.excluded);
+  }
+
+  manifestFor(folder: string, key = this.roots.get(folder)?.key) {
+    const state = key && this.states.get(key);
+    if (state && state.project.folder === folder && !state.disposed) return state.observeManifest;
+  }
 
   private drop(state: ProjectState): void {
     if (this.states.get(state.project.key) === state) this.states.delete(state.project.key);
@@ -113,7 +129,7 @@ export class ProjectCommands {
       if (!await ubuntu()) throw new Error('Project commands require Ubuntu 24.04 or 26.04.');
       checkEnvironment();
       const membership = this.workspaceGeneration;
-      const project = await selectProject(command,this.inspectFolder);
+      const project = await selectProject(command,this.inspectWorkspace());
       if (this.closed || this.workspaceGeneration !== membership || this.roots.get(project.folder) !== project) {
         throw new Error('Workspace changed. Select the project again.');
       }
@@ -175,7 +191,7 @@ export class ProjectCommands {
       if (this.closed || keyOf(await directory.stat({bigint:true})) !== project.key) throw new Error('Project replaced.');
       const state = new ProjectState(project,directory, current => {
         if (!this.active.has(project.key)) this.drop(current);
-      },this.lostRoot);
+      },this.lostRoot,p => this.links?.invalidate(p.root,p.folder,p.key));
       this.states.set(project.key,state);
       return state;
     } catch (e) {await directory.close(); throw e;}
@@ -186,6 +202,7 @@ export class ProjectCommands {
     const {root,folder,key} = project;
     const token = source.token;
     const guard = () => {
+      if (task.failure) throw new Error(task.failure);
       if (token.isCancellationRequested || this.closed || this.active.get(key) !== task) throw new Cancelled();
       checkEnvironment();
       if (!folders().includes(folder)) throw new Error('The selected project was removed.');
@@ -195,7 +212,7 @@ export class ProjectCommands {
     const initialRevision = state.revision;
     const saved = new Set<string>();
     state.saved = saved;
-    const review = new InputReview();
+    const review = new InputReview(state.observeManifest);
     state.review = review;
     checkLocation(state);
     if (review.reset(await listInputs(root))) state.revision++;
@@ -205,15 +222,12 @@ export class ProjectCommands {
         guard();
         const membership = this.workspaceGeneration;
         checkLocation(state);
-        const now = await discover(folders(),this.inspectFolder);
+        const now = this.inspectWorkspace();
         checkLocation(state);
         guard();
         if (membership !== this.workspaceGeneration) continue;
         if (!now.projects.some(p => p.key === key && p.root === root && p.folder === folder && p.source === project.source)) {
           this.drop(state);
-          const other = now.overlap(project);
-          if (other) throw new Error('The selected source root ' + project.source + ' overlaps ' +
-            other.source + ' in workspace folder ' + other.folder + '.');
           throw new Error('The selected project changed. Select the project again.');
         }
         await state.refresh();
@@ -231,10 +245,7 @@ export class ProjectCommands {
     const id = randomUUID();
     const sup = task.supervisor = new ProjectSupervisor(this.extensionPath,root,id, reason => {
       if (reason === 'root') this.lostRoot(project);
-      else {
-        history.forget();
-        this.links?.invalidate(root,folder,key);
-      }
+      else state.forgetEntry();
     });
     const cli = await sup.inspectCli(cliPath,folders()).catch(error => {
       guard();
@@ -255,13 +266,25 @@ export class ProjectCommands {
     let output: Destination | undefined;
     const validation = (saved: boolean): SupervisorValidation => ({workspaceFolders:folders(), output,
       expectedEntry:saved ? entry : undefined});
+    const removed = (failed: string, membership: number, options: SupervisorValidation) =>
+      membership !== this.workspaceGeneration && options.workspaceFolders.includes(failed) && !folders().includes(failed);
     const validate = async (saved: boolean) => {
       // Discovery and supervisor validation must cover the same workspace.
       for (;;) {
         const current = await verifyRoot();
         checkSelection();
         if (!current()) continue;
-        await sup.validate(validation(saved));
+        const membership = this.workspaceGeneration;
+        const options = validation(saved);
+        try {
+          await sup.validate(options);
+        } catch (error) {
+          checkSelection();
+          // A removed folder can disappear while the supervisor is checking
+          // its paths. Never retry a CLI, input or destination conflict.
+          if (error instanceof WorkspaceFolderError && removed(error.folder,membership,options)) continue;
+          throw error;
+        }
         checkSelection();
         if (current()) return current;
       }
@@ -274,7 +297,8 @@ export class ProjectCommands {
     }
     checkSelection();
     report('Checking inputs');
-    const links = this.links ??= new ProjectLinks((root,folder,key) => this.lostRoot({root,folder,key}));
+    const links = this.links ??= new ProjectLinks((root,folder,key) => this.lostRoot({root,folder,key}),
+      (folder,key) => this.manifestFor(folder,key), () => this.inspectWorkspace());
     const terminal = new ProjectTerminal('Mognitio · ' + titleOf(command) + ' · ' + folder + ' · ' + id.slice(0,6),
       links,sup,task.cancel);
     let completed = false;
@@ -306,12 +330,17 @@ export class ProjectCommands {
           },
           manifestChanged: current => {
             if (task.publishing && (generation !== history.generation ||
-                JSON.stringify(entry) !== JSON.stringify(current))) task.cancel();
+                JSON.stringify(entry) !== JSON.stringify(current))) {
+              task.failure ??= 'The project entry changed before publication. Confirm the destination again.';
+              task.cancel();
+            }
           }
         };
         state.executing = tracking;
         executing = true;
-        const result = await sup.execute({...validation(true),command,args,inputs:snapshot.files},{
+        const membership = this.workspaceGeneration;
+        const launch = validation(true);
+        const result = await sup.execute({...launch,command,args,inputs:snapshot.files},{
           beforeLaunch: () => {
             checkSelection();
             checkLocation(state);
@@ -337,6 +366,9 @@ export class ProjectCommands {
             return !state.observing && !token.isCancellationRequested;
           }
         });
+        if (result.status === 'retry' && result.workspaceFolder && !removed(result.workspaceFolder,membership,launch)) {
+          throw new Error(result.error ?? 'Cannot verify a workspace folder.');
+        }
         return {snapshot,tracking,result};
       };
       let run = await attempt();
@@ -346,11 +378,13 @@ export class ProjectCommands {
         checkSelection();
         checkLocation(state);
         report('Reviewing changed inputs');
-        // Require new approval even if an intervening edit was auto-saved.
-        approvedRevision = -1;
+        // A stale folder check alone does not invalidate input approval.
+        // prepareInputs still checks every intervening edit and save.
+        if (!run.result.workspaceFolder) approvedRevision = -1;
         run = await attempt();
       }
       const {snapshot,tracking,result} = run;
+      if (result.status === 'cancelled' && task.failure) result.error ??= task.failure;
       terminal.finish(result);
       completed = true;
       if (result.artifact && !result.cleanupPending && entry && generation === history.generation && !state.disposed) {

@@ -428,6 +428,39 @@ test('a stale validation grant after Auto Save accounting blocks the next explic
   },0),/Workspace changed during accounting/);
   assert.deepEqual(f.saves,[]);
 });
+for(const phase of ['notifications','accounting'])for(const condition of ['output','CLI'])
+test('a changed '+condition+' during Auto Save '+phase+' blocks the next explicit save',async t=>{
+  const f=await fixture(t),review=f.state.review=new f.api.InputReview();
+  review.reset(await f.api.listInputs(f.root));
+  const output=path.join(f.root,'app');let validations=0,cli='approved',invalidated=false;
+  const invalidate=async()=>{
+    if(invalidated)return;invalidated=true;
+    if(condition==='output')await fs.writeFile(output,'unrelated');
+    else cli='changed';
+  };
+  if(phase==='accounting'){
+    const account=review.account.bind(review);
+    review.account=async(...args)=>{const value=await account(...args);await invalidate();return value;};
+  }else{
+    const settled=review.settled.bind(review);
+    review.settled=async()=>{await settled();if(validations)await invalidate();};
+  }
+  f.window.showWarningMessage=async(title,options,action)=>{
+    f.prompts.push({title,...options,action});assert.equal(f.prompts.length,1);
+    const doc=f.docs[1];await fs.writeFile(doc.uri.fsPath,doc.getText());doc.isDirty=false;
+    void review.saved('src/other.mgn',doc.uri.fsPath,doc.getText());return action;
+  };
+  await assert.rejects(f.api.prepareInputs(f.state,()=>{},async()=>{
+    validations++;
+    if(condition==='output' && await fs.stat(output).then(()=>true,()=>false))throw Error('Output destination changed');
+    if(cli!=='approved')throw Error('CLI distribution changed');
+    return ()=>true;
+  },0),condition==='output'?/Output destination changed/:/CLI distribution changed/);
+  assert(invalidated);assert.deepEqual(f.saves,[]);
+  assert.equal(await fs.readFile(f.docs[0].uri.fsPath,'utf8'),'before');
+  assert(f.docs[0].isDirty);assert(!f.docs[1].isDirty);
+  if(condition==='output')assert.equal(await fs.readFile(output,'utf8'),'unrelated');
+});
 test('notification evidence is reused without rereading an already verified editor save',async t=>{
   const f=await fixture(t,['src/example.mgn']),file=f.docs[0].uri.fsPath,base=require('node:fs');let reads=0;
   const api=load({}, {}, {}, {'node:fs':{...base,promises:{...fs,async open(name,...args){

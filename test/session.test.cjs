@@ -24,7 +24,7 @@ const uri = value => {
     fsPath:fileURLToPath(parsed), toString:() => parsed.href};
 };
 
-async function fixture(t) {
+async function fixture(t,manifestFor) {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mognitio-session-'));
   const manifest = path.join(directory, 'mognitio.toml');
   await fs.promises.writeFile(manifest, 'invalid A');
@@ -90,7 +90,7 @@ async function fixture(t) {
   mod._compile(code, 'session-fixture.cjs');
   const session = new mod.exports.Session('fixture',
     {uri:uri(pathToFileURL(directory).href),name:'fixture'}, [], {info() {},error:message => {throw new Error(message);}},
-    undefined);
+    undefined,manifestFor);
   // Observe completion without making the production notification callback blocking.
   let pending;
   if (session.publishManifest) {
@@ -298,3 +298,18 @@ for (const history of [['disk B','disk B'], ['disk C','disk B'], [null,'disk B']
     assert.deepEqual(f.shown.at(-1), accepted ? [{message:'B error'}] : []);
   });
 }
+
+test('the project observer receives the exact manifest read for diagnostics, even across a delayed close',async t=>{
+  const observations=[];
+  const f=await fixture(t,folder=>contents=>observations.push({folder,contents}));
+  const text='[project]\nname="demo"\n#'+'語'.repeat(24000)+'\nroot_namespace="Other"\n';
+  await f.save(text);
+  const barrier=f.holdClose(1),pending=f.session.restoreManifest(f.manifestUri);
+  await barrier.held;
+  try {
+    await f.save(text.replace('Other','Demo'));
+    assert.equal(observations.length,1);
+    assert.equal(observations[0].folder,path.dirname(f.manifestUri.fsPath));
+  } finally {await barrier.release();await pending;}
+  assert.equal(await observations[0].contents,text);
+});

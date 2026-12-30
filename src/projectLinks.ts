@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
 import {constants} from 'node:fs';
-import {keyOf, listInputs, stamp} from './projectContext';
+import {inputBytes, keyOf, listInputs, manifest, type ManifestObserver, stamp} from './projectContext';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {CompilerLocation, SourceSpan, digest, fragments, parseCompilerDiagnostics} from './projectLinkData';
@@ -24,7 +24,9 @@ export class ProjectLinks implements vscode.Disposable {
   private results = new Map<vscode.Terminal, Result>();
   private subscriptions: vscode.Disposable[] = [];
   private disposed = false;
-  constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string) => void) {
+  constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string) => void,
+              private readonly manifestFor?: (folder: string, key: string) => ManifestObserver | undefined,
+              private readonly checkWorkspace?: () => void) {
     const provider: vscode.TerminalLinkProvider<Link> = {
       provideTerminalLinks: context => this.provide(context),
       handleTerminalLink: link => this.follow(link),
@@ -74,7 +76,7 @@ export class ProjectLinks implements vscode.Disposable {
       if (path.isAbsolute(name) || (path.sep === '\\' && name.includes('\\')) || name.split('/').some(p => !p || p === '.' || p === '..')) {
         this.retire(state, 'The compiler inputs could not be verified.'); return;
       }
-      const observed = await this.readInput(root, name);
+      const observed = await this.readInput(state, root, name);
       if (!this.current(state)) return;
       if (observed.identity !== expected.get(name) || observed.hash !== digest(original)) {await this.inputFailure(state, 'The compiler inputs changed.'); return;}
       records.push(observed);
@@ -91,7 +93,11 @@ export class ProjectLinks implements vscode.Disposable {
       label: d.file + ' (' + d.line + ', ' + d.column + ')', message: d.phase + ': ' + d.message, related: d.related};
   }
 
-  private async readInput(root: string, name: string): Promise<Input> {
+  private observer(state: Result): ManifestObserver | undefined {
+    if (state.workspaceRoot && state.rootIdentity) return this.manifestFor?.(state.workspaceRoot,state.rootIdentity);
+  }
+
+  private async readInput(state: Result, root: string, name: string): Promise<Input> {
     let current = root;
     const parts = name.split('/');
     for (let i = 0; i < parts.length; i++) {
@@ -103,7 +109,7 @@ export class ProjectLinks implements vscode.Disposable {
     try {
       const before = await file.stat({bigint:true});
       if (!before.isFile() || before.nlink !== 1n) throw Error('Unsafe input');
-      const bytes = await file.readFile();
+      const bytes = await inputBytes(name,file.readFile(),this.observer(state));
       const after = await fs.lstat(current, {bigint:true});
       if (after.isSymbolicLink() || stamp(before) !== stamp(after)) throw Error('Changed input');
       return {name, identity: stamp(after), hash: digest(bytes), textHash: digest(editorText(bytes))};
@@ -181,6 +187,8 @@ export class ProjectLinks implements vscode.Disposable {
       const workspaceStat = await fs.stat(workspaceRoot, {bigint: true});
       if (!this.current(state)) return false;
       if (!workspaceStat.isDirectory() || keyOf(workspaceStat) !== expected) throw Error('Changed workspace project');
+      // The same root may have become ineligible without changing identity.
+      this.checkWorkspace?.();
       return this.current(state);
     } catch {
       if (this.current(state)) this.loseMembership(state, 'The project root or workspace alias no longer matches this result.');
@@ -199,16 +207,22 @@ export class ProjectLinks implements vscode.Disposable {
       }
       for (const record of state.inputs) {
         if (!this.current(state)) return false;
-        const observed = await this.readInput(root, record.name);
+        const observed = await this.readInput(state, root, record.name);
         if (!this.current(state)) return false;
         if (observed.identity !== record.identity || observed.hash !== record.hash) throw Error('Changed input');
         for (const document of vscode.workspace.textDocuments) {
           if (document.uri.scheme === 'file' && [root,state.workspaceRoot!].some(base => path.resolve(document.uri.fsPath) === path.join(base, record.name)) &&
-              digest(document.getText()) !== record.textHash) throw Error('Changed document');
+              this.documentChanged(state,record,document)) throw Error('Changed document');
         }
       }
       return await this.checkProject(state);
     } catch {await this.inputFailure(state, 'The project inputs no longer match this result.'); return false;}
+  }
+
+  private documentChanged(state: Result, record: Input, document: vscode.TextDocument): boolean {
+    const text = document.getText();
+    if (record.name === manifest) this.observer(state)?.(text);
+    return digest(text) !== record.textHash;
   }
 
   private async inputFailure(state: Result, reason: string): Promise<void> {
@@ -326,7 +340,7 @@ export class ProjectLinks implements vscode.Disposable {
       const document = await opened.value, version = document.version;
       const record = state.inputs?.find(input => input.name === target.file);
       const range = new vscode.Range(target.span.start.line, target.span.start.character, target.span.end.line, target.span.end.character);
-      const verify = () => !!record && document.version === version && digest(document.getText()) === record.textHash &&
+      const verify = () => !!record && document.version === version && !this.documentChanged(state,record,document) &&
         digest(document.getText(range)) === target.selectedHash;
       const shown = await this.guarded(state, generation, () => vscode.window.showTextDocument(document), verify);
       if (!shown) {refuse(); return;}

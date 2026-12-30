@@ -12,6 +12,9 @@ export interface CliIdentity {
   selected: string; distribution: string; version: string; build: string;
   identity: Record<string, unknown>;
 }
+export class WorkspaceFolderError extends Error {
+  constructor(message: string, readonly folder: string) {super(message);}
+}
 export interface SupervisorValidation {
   workspaceFolders: string[];
   expectedEntry?: {name: string; root_namespace: string};
@@ -24,6 +27,7 @@ export interface ExecutionOptions extends SupervisorValidation {
 }
 export interface ExecutionResult {
   status: 'finished' | 'cancelled' | 'failed' | 'pending' | 'retry';
+  workspaceFolder?: string;
   cleanupPending?: boolean;
   exitCode?: number;
   signal?: string;
@@ -178,7 +182,9 @@ export class ProjectSupervisor {
         const task = this.pendingRequests.get(message.seq);
         if (!task) continue;
         this.pendingRequests.delete(message.seq);
-        if (message.error) task.reject(new Error(message.error));
+        if (message.error && typeof message.workspaceFolder === 'string') {
+          task.reject(new WorkspaceFolderError(message.error,message.workspaceFolder));
+        } else if (message.error) task.reject(new Error(message.error));
         else task.resolve(message.result);
       } else if (message.type === 'invalidated' && (message.reason === 'root' || message.reason === 'entry')) {
         this.invalidated?.(message.reason);

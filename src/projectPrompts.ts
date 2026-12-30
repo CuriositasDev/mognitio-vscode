@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {promises as fs} from 'node:fs';
-import {discover, missing, Project, relativeInput, resolveFolder} from './projectContext';
+import {discover, missing, Project, relativeInput} from './projectContext';
 import {chosen} from './projectSave';
 import type {Candidates} from './projectHistory';
 import type {CliIdentity, ProjectCommand, SupervisorValidation} from './projectSupervisor';
@@ -12,8 +12,7 @@ export function folders(): string[] {
   return list.map(f => f.uri.fsPath);
 }
 
-export async function selectProject(command: ProjectCommand, inspect = resolveFolder): Promise<Project> {
-  const {projects, problems} = await discover(folders(),inspect);
+export async function selectProject(command: ProjectCommand, {projects,problems} = discover(folders())): Promise<Project> {
   if (!projects.length) throw new Error(['Open a project folder with mognitio.toml at its root.', ...problems].join('\n'));
   const active = vscode.window.activeTextEditor?.document.uri;
   const owner = active?.scheme === 'file' ? projects.find(p => relativeInput(p, active.fsPath)) : undefined;

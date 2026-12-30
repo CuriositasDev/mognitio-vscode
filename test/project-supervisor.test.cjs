@@ -282,13 +282,15 @@ sys.addaudithook(observe)
 `);
  const script=phase==='rename'?publication:path.join(f.directory,phase==='build'?'cli':'runtime/supervisor.py');
  const waitAt={
-  validate:'self.validate(data)',build:'os.chmod(target,0o755)',
+  preflight:'self.validate(data)',compare:'content = stream.read()',validate:'self.validate(data)',build:'os.chmod(target,0o755)',
   autosave:'self.check_inputs(inputs)',launch:'generated = os.path.join(self.toolchain.private_directory',
   stage:'self.target.stage(generated',grant:'self.target.revalidate(self.publication_folders, self.may_write)',
   rename:'if may_rename is not None and not may_rename():'
  }[phase];
  const code=fs.readFileSync(script,'utf8');
- const start=code.indexOf(waitAt,phase==='rename'?code.indexOf('if self.previous is None:',code.indexOf('def publish(')):0);
+ const offset=phase==='rename'?code.indexOf('if self.previous is None:',code.indexOf('def publish(')):
+   phase==='preflight'?code.indexOf('def execute('):0;
+ const start=code.indexOf(waitAt,offset);
  assert(start>=0);
  const indent=code.slice(code.lastIndexOf('\n',start)+1,start);
  const barrier=[
@@ -352,14 +354,20 @@ sys.addaudithook(observe)
  // of the release fields on the machine running the Linux process tests.
  const localFs={...fs,promises:{...fs.promises,async open(file,...args){
   const handle=await fs.promises.open(file,...args);
-  if(hooks.read && file===path.join(f.root,'mognitio.toml')){
+  if(hooks.read || hooks.afterRead || hooks.beforeRead){
    const read=handle.readFile.bind(handle);
-   handle.readFile=async(...args)=>{const value=await read(...args);await hooks.read?.(value);return value;};
+   handle.readFile=async(...args)=>{
+    hooks.beforeRead?.(file,args[0]);
+    const value=await read(...args);
+    if(file===path.join(f.root,'mognitio.toml'))await hooks.read?.(value);
+    await hooks.afterRead?.(file);
+    return value;
+   };
   }
   return handle;
  },readFile:(file,...args)=>file==='/etc/os-release' ?
   Promise.resolve('ID=ubuntu\nVERSION_ID=26.04\n') : fs.promises.readFile(file,...args)}};
- mod.require=id=>id==='vscode'?vscode:id==='node:fs'?localFs:require(id);
+ mod.require=id=>id==='vscode'?vscode:id==='node:fs'?localFs:id==='node:fs/promises'?localFs.promises:require(id);
  mod._compile(bundle,__filename);
  const commands=new mod.exports.ProjectCommands(f.directory,()=>undefined);
  t.after(()=>commands.shutdown());
@@ -585,9 +593,7 @@ for(const change of ['hidden input','new source','after Auto Save'])test('extern
  assert(!fs.existsSync(path.join(h.f.root,'started')));
  assert.equal(fs.readFileSync(path.join(h.f.root,name),'utf8'),'external');
 });
-for(const phase of ['validate','rename'])test('a link detecting a root switch invalidates the active operation at '+phase,async t=>{
- const h=await commandFixture(t,phase),alias=h.alias();
- const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+async function diagnosticLink(h,state,alias){
  const inputs=h.f.inputs,stamps=new Map(),terminal={};let text='';
  for(const name of inputs.keys()){
   const s=fs.statSync(path.join(h.f.root,name),{bigint:true});
@@ -600,6 +606,12 @@ for(const phase of ['validate','rename'])test('a link detecting a root switch in
  assert(line,text);
  const [link]=await h.hooks.provider.provideTerminalLinks({terminal,line});
  assert(link);
+ return link;
+}
+for(const phase of ['validate','rename'])test('a link detecting a root switch invalidates the active operation at '+phase,async t=>{
+ const h=await commandFixture(t,phase),alias=h.alias();
+ const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+ const link=await diagnosticLink(h,state,alias);
  await h.pause(phase==='rename'?'build':'test',async()=>{
   retarget(alias,h.f.directory);
   await h.hooks.provider.handleTerminalLink(link);
@@ -848,4 +860,209 @@ test('successive folder removals do not ignore an unresolved folder that is stil
  });
  assert(!fs.existsSync(h.output));
  assert.match(h.messages.join(''),/protected.*resolve/i);
+});
+
+for(const change of ['namespace','comment'])test('observed entry in delayed save verification, '+change,async t=>{
+ const h=await commandFixture(t,'validate'),state=await priorBuild(h);
+ const original=fs.statSync(h.output).ino,generation=state.history.generation;
+ const file=path.join(h.f.root,manifestName),text=fs.readFileSync(file,'utf8');
+ const doc=h.edit(manifestName,text);
+ let checked=false;
+ h.hooks.prompt=async(title,action)=>{
+  if(title==='Save the selected project inputs?'){
+   doc.isDirty=false;
+   fs.writeFileSync(file,change==='namespace'?text.replace('Demo','Other'):text+'# note\n');
+   h.hooks.saved(doc);
+   await state.review.settled();
+   fs.writeFileSync(file,text);
+   checked=true;
+  }
+  return action;
+ };
+ await h.commands.run('build');
+ assert(checked);
+ assert.equal(fs.statSync(h.output).ino===original,change==='namespace');
+ assert.equal(state.history.generation!==generation,change==='namespace');
+ assert.deepEqual(state.history.args,change==='namespace'?[]:['previous']);
+ assert.equal(!!state.history.previous(h.output),change==='comment');
+});
+
+for(const change of ['namespace','name','comment'])test('observed entry from an old diagnostic before rename, '+change,async t=>{
+ const h=await commandFixture(t,'rename'),state=await priorBuild(h);
+ const original=fs.statSync(h.output).ino;
+ const file=path.join(h.f.root,manifestName),text=fs.readFileSync(file,'utf8');
+ const link=await diagnosticLink(h,state,h.f.root);
+ await h.pause('build',async()=>{
+  fs.writeFileSync(file,change==='namespace'?text.replace('Demo','Other'):
+    change==='name'?text.replace('demo','other'):text+'# note\n');
+  await h.hooks.provider.handleTerminalLink(link);
+  fs.writeFileSync(file,text);
+  assert.match(h.confirmations.at(-1),/Run the command again/);
+ });
+ assert.equal(fs.statSync(h.output).ino===original,change!=='comment');
+ assert.deepEqual(state.history.args,change==='comment'?['previous']:[]);
+ assert.equal(!!state.history.previous(h.output),change==='comment');
+});
+
+function temporaryExclusion(h,kind){
+ const manifest=path.join(h.f.root,manifestName);
+ if(kind==='missing')return async during=>{
+  fs.renameSync(manifest,manifest+'.old');
+  try{await during();}finally{fs.renameSync(manifest+'.old',manifest);}
+ };
+ const other=siblingProject(h,'independent'),alias=other+'-alias';
+ const nested=path.join(h.f.root,'src','nested');
+ fs.mkdirSync(path.join(nested,'src'),{recursive:true});
+ fs.copyFileSync(manifest,path.join(nested,manifestName));
+ fs.symlinkSync(other,alias);h.addFolder(alias);
+ return async during=>{
+  retarget(alias,nested);
+  try{await during();}finally{retarget(alias,other);}
+ };
+}
+for(const kind of ['missing','overlap'])for(const op of ['run','build']){
+ test('picker exclusion blocks '+op+' after the project becomes eligible again, '+kind,async t=>{
+  const h=await commandFixture(t,'rename'),exclude=temporaryExclusion(h,kind);
+  const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+  const inspect=()=>exclude(async()=>{
+   await h.commands.run('test');
+   assert.match(h.errors.pop()??'',kind==='missing'?/Missing or unsafe/:/Overlapping source/);
+  });
+  if(op==='run'){
+   const doc=h.edit(sourceName,'not approved after exclusion');
+   let inspected=false;
+   h.hooks.prompt=async(title,action)=>{
+    if(title==='Confirm Run Project'){await inspect();inspected=true;}
+    return action;
+   };
+   await h.commands.run('run');
+   assert(inspected);
+   assert(!fs.existsSync(path.join(h.f.root,'started')));
+   assert(doc.isDirty);
+  }else{
+   await h.pause('build',inspect);
+   assert.equal(fs.statSync(h.output).ino,original);
+   assert.match(h.messages.join(''),kind==='missing'?/missing|unsafe/i:/overlap/i);
+  }
+  assert.equal(state.history.retained,false);
+ });
+}
+
+for(const conflict of [true,false])test('auto-save verification precedes final output validation, conflict='+conflict,async t=>{
+ const h=await commandFixture(t,'validate');
+ const pending=h.edit(sourceName,'pending source');
+ const second='src/other.mgn',file=path.join(h.f.root,second);
+ fs.writeFileSync(file,'before');
+ const saved=h.edit(second,'saved automatically');
+ let verified=false;
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Save the selected project inputs?'){
+   fs.writeFileSync(file,saved.getText());saved.isDirty=false;
+   // Auto Save completed. Its editor notification has not yet arrived.
+   h.hooks.afterRead=read=>{
+    if(read!==file||verified)return;
+    verified=true;
+    if(conflict)fs.writeFileSync(h.output,'existing file');
+   };
+  }
+  return action;
+ };
+ await h.commands.run('build');
+ assert(verified);
+ assert.equal(pending.isDirty,conflict);
+ assert.equal(fs.readFileSync(pending.uri.fsPath,'utf8'),conflict?'source snapshot\n':'pending source');
+ assert.equal(fs.readFileSync(file,'utf8'),'saved automatically');
+ if(conflict){
+  assert.match(h.errors.join(''),/already exists/);
+  assert.equal(fs.readFileSync(h.output,'utf8'),'existing file');
+ }else assert(fs.existsSync(h.output));
+});
+
+for(const dirty of [false,true])test('validation after folder removal rechecks the workspace before '+(dirty?'save':'launch'),async t=>{
+ const h=await commandFixture(t,'validate'),remove=removableAlias(h,'unrelated');
+ const doc=dirty?h.edit(sourceName,'approved'):undefined;
+ await h.pause('build',remove);
+ assert(fs.existsSync(h.output));
+ if(doc)assert(!doc.isDirty);
+});
+test('validation after folder removal still rejects a real output conflict',async t=>{
+ const h=await commandFixture(t,'validate'),remove=removableAlias(h,'unrelated');
+ const doc=h.edit(sourceName,'pending');
+ await h.pause('build',()=>{remove();fs.writeFileSync(h.output,'other');},/already exists/);
+ assert(doc.isDirty);
+ assert.equal(fs.readFileSync(h.output,'utf8'),'other');
+});
+
+test('observed entry during the supervisor byte comparison also clears both candidates',async t=>{
+ const h=await commandFixture(t,'compare'),state=await priorBuild(h);
+ const file=path.join(h.f.root,manifestName),text=fs.readFileSync(file,'utf8');
+ await h.pause('test',()=>fs.writeFileSync(file,text.replace('Demo','Other')),/changed|cancelled/i);
+ fs.writeFileSync(file,text);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert(!state.history.retained);
+});
+
+test('observed entry during a snapshot still counts when the final stamp check fails',async t=>{
+ const h=await commandFixture(t,'validate'),state=await priorBuild(h);
+ const file=path.join(h.f.root,manifestName),text=fs.readFileSync(file,'utf8');
+ let changed=false;
+ h.hooks.beforeRead=(name,encoding)=>{
+  if(name===file&&!encoding){fs.writeFileSync(file,text.replace('Demo','Other'));changed=true;}
+ };
+ h.hooks.afterRead=name=>{if(changed&&name===file)fs.writeFileSync(file,text);};
+ await h.commands.run('test');
+ assert(changed);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert(!state.history.retained);
+});
+
+test('an observed entry read by a diagnostic holds the pending replacement until it settles',async t=>{
+ const h=await commandFixture(t,'rename'),state=await priorBuild(h),original=fs.statSync(h.output).ino;
+ const link=await diagnosticLink(h,state,h.f.root);
+ const file=path.join(h.f.root,manifestName),text=fs.readFileSync(file,'utf8');
+ let follow,release,read;
+ const barrier=new Promise(resolve=>{release=resolve;});
+ t.after(release);
+ await h.pause('build',async()=>{
+  h.hooks.read=async value=>{if(String(value).includes('Other')){read=true;await barrier;}};
+  fs.writeFileSync(file,text.replace('Demo','Other'));
+  follow=h.hooks.provider.handleTerminalLink(link);
+  for(let i=0;i<200&&!read;i++)await wait(5);
+  assert(read);
+  fs.writeFileSync(file,text);
+  setTimeout(release,120);
+ });
+ await follow;
+ assert.equal(fs.statSync(h.output).ino,original);
+ assert(!state.history.retained);
+});
+
+for(const kind of ['missing','overlap'])test('eligibility loss during diagnostic navigation prevents replacement, '+kind,async t=>{
+ const h=await commandFixture(t,'rename'),exclude=temporaryExclusion(h,kind);
+ const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+ const link=await diagnosticLink(h,state,h.f.root);
+ await h.pause('build',()=>exclude(()=>h.hooks.provider.handleTerminalLink(link)));
+ assert.equal(fs.statSync(h.output).ino,original);
+ assert(!state.history.retained);
+});
+
+test('validation after folder removal fails closed on a second unresolved folder still in the workspace',async t=>{
+ const h=await commandFixture(t,'validate'),remove=removableAlias(h,'removed');
+ removableAlias(h,'staying');
+ const doc=h.edit(sourceName,'not saved');
+ await h.pause('build',()=>{
+  remove();fs.renameSync(path.join(h.f.directory,'staying'),path.join(h.f.directory,'moved'));
+ },/resolve/i);
+ assert(doc.isDirty);
+ assert(!fs.existsSync(h.output));
+});
+
+for(const removed of [true,false])test('validation after folder removal at the final launch check, removed='+removed,async t=>{
+ const h=await commandFixture(t,'preflight'),remove=removableAlias(h,'unrelated');
+ await h.pause('build',()=>{
+  if(removed)remove();
+  else fs.renameSync(path.join(h.f.directory,'unrelated'),path.join(h.f.directory,'moved'));
+ },removed?undefined:/resolve/i);
+ assert.equal(fs.existsSync(h.output),removed);
+ assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,0);
 });

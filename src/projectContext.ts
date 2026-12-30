@@ -1,10 +1,18 @@
 import * as path from 'node:path';
-import {constants, promises as fs, realpathSync, statSync, type BigIntStats} from 'node:fs';
+import {constants, promises as fs, lstatSync, realpathSync, statSync, type BigIntStats} from 'node:fs';
 import type {parse as ParseToml} from 'smol-toml' with {'resolution-mode': 'import'};
 const {parse}: {parse: typeof ParseToml} = require('smol-toml');
 import {conflicts, contains} from './policy';
 
 export const manifest = 'mognitio.toml';
+export type ManifestObserver = (text: string | Promise<string>) => void;
+
+// Register the read before yielding. Even a result rejected by a later stamp
+// or content check is evidence for the project's entry history.
+export function inputBytes(name: string, read: Promise<Buffer>, observe?: ManifestObserver): Promise<Buffer> {
+  if (name === manifest && observe) observe(read.then(bytes => bytes.toString('utf8')));
+  return read;
+}
 export type Entry = {name: string, root_namespace: string};
 export type Project = {folder: string, root: string, key: string, source: string, sourceKey?: string};
 export type Inputs = {files: Map<string, Buffer>, stamps: Map<string, string>};
@@ -56,7 +64,7 @@ export function relativeInput(p: Project, file: string): string | undefined {
 }
 export function missing(e: unknown): boolean {return (e as NodeJS.ErrnoException)?.code === 'ENOENT';}
 
-// Only the workspace roots and their immediate src entries are inspected
+// Only roots and their immediate src and manifest entries are inspected
 // synchronously. A folder event alone cannot detect a retargeted alias.
 export function resolveFolder(folder: string): Project | undefined {
   try {
@@ -73,36 +81,46 @@ export function resolveFolder(folder: string): Project | undefined {
   } catch {return undefined;}
 }
 
-export async function discover(folders: string[], inspect = resolveFolder) {
-  const problems: string[] = [];
-  const observed = folders.map(inspect);
-  const roots: Project[] = [];
-  for (const [i, root] of observed.entries()) {
-    if (root) roots.push(root);
-    else problems.push('Cannot resolve ' + folders[i]);
-  }
-  const current = () => {
-    let stable = true;
-    for (const [i, prior] of observed.entries()) {
-      const now = inspect(folders[i]);
-      if (prior?.root !== now?.root || prior?.key !== now?.key) stable = false;
-      if (prior?.source !== now?.source || prior?.sourceKey !== now?.sourceKey) stable = false;
+export type Exclusion = {project: Project; reason: 'manifest' | 'overlap'; message: string};
+
+// Discovery and the last synchronous save/launch check report the same
+// exclusions. Notify the host even if the picker will have no valid items.
+export function discover(folders: string[], inspect = resolveFolder, exclude?: (failure: Exclusion) => void) {
+  const scan = () => {
+    const problems: string[] = [], projects: Project[] = [];
+    const observed = folders.map(inspect);
+    const roots = observed.filter((p): p is Project => !!p);
+    for (const [i,p] of observed.entries()) if (!p) problems.push('Cannot resolve ' + folders[i]);
+    const blocked = conflicts(roots.map(p => p.source));
+    for (const [i,project] of roots.entries()) {
+      let failure: Exclusion;
+      if (blocked.has(i)) {
+        const other = roots.find(p => p !== project && conflicts([project.source,p.source]).size)!;
+        failure = {project, reason:'overlap', message:'Overlapping source root: ' + project.source +
+          ' in ' + project.folder + ' overlaps ' + other.source + ' in ' + other.folder + '.'};
+      } else {
+        try {
+          const file = lstatSync(path.join(project.root,manifest));
+          if (file.isFile() && file.nlink === 1) {projects.push(project); continue;}
+        } catch { /* An unavailable manifest also ends the selection. */ }
+        failure = {project, reason:'manifest', message:'Missing or unsafe mognitio.toml in ' + project.folder};
+      }
+      exclude?.(failure);
+      problems.push(failure.message);
     }
-    return stable;
+    return {observed,projects,problems};
   };
-  const blocked = conflicts(roots.map(p => p.source));
-  const projects: Project[] = [];
-  for (const [i, p] of roots.entries()) {
-    if (blocked.has(i)) {problems.push('Overlapping source root: ' + p.folder + ' → ' + p.source); continue;}
-    try {
-      const m = await fs.lstat(path.join(p.root, manifest));
-      if (!m.isFile() || m.nlink !== 1) throw new Error();
-      projects.push(p);
-    } catch {problems.push('Missing or unsafe mognitio.toml in ' + p.folder);}
-  }
-  const overlap = (selected: Project) => roots.find(other => other.folder !== selected.folder &&
-    conflicts([selected.source,other.source]).size > 0);
-  return {projects, problems, current, overlap};
+  const {observed,projects,problems} = scan();
+  const current = () => {
+    const next = scan();
+    return projects.length === next.projects.length && projects.every((p,i) => next.projects[i].folder === p.folder) &&
+      observed.every((prior,i) => {
+        const now = next.observed[i];
+        return prior?.root === now?.root && prior?.key === now?.key &&
+          prior?.source === now?.source && prior?.sourceKey === now?.sourceKey;
+      });
+  };
+  return {projects,problems,observed,current};
 }
 
 export async function listInputs(root: string): Promise<Map<string,string>> {
@@ -135,13 +153,13 @@ export async function listInputs(root: string): Promise<Map<string,string>> {
 export function sameInputs(a: Map<string,string>, b: Map<string,string>): boolean {
   return a.size === b.size && [...a].every(([file, value]) => b.get(file) === value);
 }
-export async function snapshot(root: string, stamps: Map<string,string>): Promise<Inputs> {
+export async function snapshot(root: string, stamps: Map<string,string>, observe?: ManifestObserver): Promise<Inputs> {
   const files = new Map<string,Buffer>();
   for (const [name, expected] of stamps) {
     const fd = await fs.open(path.join(root, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       if (stamp(await fd.stat({bigint:true})) !== expected) throw new Error('Changed input: ' + name);
-      files.set(name, await fd.readFile());
+      files.set(name, await inputBytes(name,fd.readFile(),observe));
       if (stamp(await fd.stat({bigint:true})) !== expected) throw new Error('Changed input: ' + name);
     } finally {await fd.close();}
   }

@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import {createHash} from 'node:crypto';
 import {constants, promises as fs, lstatSync} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {entryOf, keyOf, manifest, Project, relativeInput, sameInputs, stamp, type Entry} from './projectContext';
+import {entryOf, inputBytes, keyOf, manifest, type ManifestObserver, Project, relativeInput, sameInputs, stamp, type Entry} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
 function close(fd: FileHandle): void {void fd.close().catch(() => {});}
@@ -69,14 +69,14 @@ export class Candidates {
 }
 
 /** Bind an editor snapshot to one stable, regular UTF-8 input, including UTF-8 BOM. */
-export async function verifiedSave(file: string, text: string): Promise<string | undefined> {
+export async function verifiedSave(file: string, text: string, observe?: ManifestObserver): Promise<string | undefined> {
   if (typeof text !== 'string') return;
   try {
     const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const before = await fd.stat({bigint:true});
       if (!before.isFile() || before.nlink !== 1n) return;
-      const bytes = await fd.readFile();
+      const bytes = await inputBytes(path.basename(file),fd.readFile(),observe);
       const after = await fd.stat({bigint:true}), current = await fs.lstat(file,{bigint:true});
       if (!current.isFile() || current.nlink !== 1n || stamp(before) !== stamp(after) || stamp(before) !== stamp(current)) return;
       const decoded = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
@@ -97,6 +97,8 @@ export class InputReview {
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
 
+  constructor(private readonly observeManifest?: ManifestObserver) {}
+
   private identity(file: string): string | undefined {
     try {return stamp(lstatSync(file,{bigint:true}));} catch {return undefined;}
   }
@@ -112,7 +114,7 @@ export class InputReview {
       return Promise.resolve(undefined);
     }
     const generation = this.generation;
-    const operation = verifiedSave(file,text).then(value => {
+    const operation = verifiedSave(file,text,this.observeManifest).then(value => {
       if (generation !== this.generation) return;
       if (!value) {this.multiple = true; return;}
       if (this.changes.get(name) === value) this.changes.delete(name);
@@ -167,7 +169,8 @@ export class ProjectState implements vscode.Disposable {
 
   constructor(readonly project: Project, private directory: FileHandle,
               private onIdle?: (state: ProjectState) => void,
-              readonly lostRoot?: (project: Project) => void) {
+              readonly lostRoot?: (project: Project) => void,
+              private readonly entryLost?: (project: Project) => void) {
     const capture = (doc: vscode.TextDocument, edited: boolean, saved = false) => {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
@@ -187,7 +190,7 @@ export class ProjectState implements vscode.Disposable {
         else {
           const text = doc.getText();
           if (edited) this.executing?.manifestChanged?.(entryOf(text));
-          this.enqueue(() => text);
+          this.observeManifest(text);
         }
       }
     };
@@ -204,10 +207,7 @@ export class ProjectState implements vscode.Disposable {
       if (!name) return;
       this.review?.observe(name,uri.fsPath,removed);
       if (name === manifest) {
-        if (removed) {
-          this.history.forget();
-          this.executing?.manifestChanged?.(undefined);
-        }
+        if (removed) this.forgetEntry();
         this.disk();
       }
       const active = this.executing;
@@ -221,14 +221,27 @@ export class ProjectState implements vscode.Disposable {
       watcher.onDidCreate(u => event(u,false)), watcher.onDidDelete(u => event(u,true)));
   }
 
+  forgetEntry(): void {
+    if (this.disposed) return;
+    this.history.forget();
+    this.entryLost?.(this.project);
+    this.executing?.manifestChanged?.(undefined);
+  }
+
   private enqueue(read: () => string | Promise<string>): void {
     // Hold outstanding grants from receipt until every earlier observation
     // has been interpreted, including an entry change followed by a reversal.
     if (++this.pending === 1) this.executing?.observing?.(true);
     this.timeline = this.timeline.then(async () => {
-      const text = await read();
-      if (!this.disposed) this.history.observe(text);
-    }).catch(() => this.history.forget()).then(() => {
+      const generation = this.history.generation;
+      try {
+        const text = await read();
+        if (!this.disposed) this.history.observe(text);
+      } catch {
+        if (!this.disposed) this.history.forget();
+      }
+      if (!this.disposed && generation !== this.history.generation) this.entryLost?.(this.project);
+    }).then(() => {
       if (this.disposed) return;
       this.executing?.manifestChanged?.(this.history.entry);
       if (--this.pending === 0) this.executing?.observing?.(false);
@@ -244,8 +257,16 @@ export class ProjectState implements vscode.Disposable {
         return await file.readFile('utf8');
       } finally {await file.close();}
     })();
-    void observation.catch(() => {});
+    this.observeManifest(observation);
+  }
+
+  // Disk reads and editor events share one ordered timeline. Keep a dirty
+  // editor's entry selected after accounting for any intervening disk value.
+  readonly observeManifest: ManifestObserver = observation => {
+    if (typeof observation !== 'string') void observation.catch(() => {});
+    if (this.disposed) return;
     this.enqueue(() => observation);
+    if (typeof observation === 'string') return;
     try {
       const dirty = documents(this.project).get(manifest);
       if (dirty?.isDirty) {
@@ -253,15 +274,13 @@ export class ProjectState implements vscode.Disposable {
         this.enqueue(() => text);
       }
     } catch {
-      this.history.forget();
-      this.executing?.manifestChanged?.(undefined);
+      this.forgetEntry();
     }
-  }
+  };
   async refresh(): Promise<void> {
     const current = documents(this.project).get(manifest);
     if (current?.isDirty) {
-      const text = current.getText();
-      this.enqueue(() => text);
+      this.observeManifest(current.getText());
     } else this.disk();
     await this.settled();
     if (keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
