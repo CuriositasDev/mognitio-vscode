@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {buildSync} = require('esbuild');
 const Module = require('node:module');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const path = require('node:path');
 const source = buildSync({entryPoints:['src/projectLinks.ts'],bundle:true,platform:'node',format:'cjs',external:['vscode'],write:false}).outputFiles[0].text;
 const tick=()=>new Promise(resolve=>setTimeout(resolve,5));
@@ -15,7 +16,7 @@ async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type
  const workspaceRoot=workspaceAlias?path.join(root,'workspace'):root;
  if(workspaceAlias)await fs.symlink(root,workspaceRoot);
  const change=event(),folders=event(),closed=event(),diskChange=event(),diskCreate=event(),diskDelete=event();
- let provider,valid=true,opened=0,shown=0,warning=[],output='',watchDisposed=false,holdOpen;
+ let provider,valid=true,opened=0,shown=0,warning=[],output='',watchDisposed=false,holdOpen,holdShow,onStat,onTextRead;
  const uri=file=>({scheme:'file',fsPath:file,toString(){return 'file:'+file;}});
  class Position{constructor(line,character){this.line=line;this.character=character;}}
  class Range{constructor(a,b,c,d){if(typeof a==='number'){this.start=new Position(a,b);this.end=new Position(c,d);}else{this.start=a;this.end=b;}}}
@@ -23,14 +24,16 @@ async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type
   getWorkspaceFolder:()=>({uri:uri(workspaceRoot)}),
   createFileSystemWatcher:()=>({onDidChange:diskChange.on,onDidCreate:diskCreate.on,onDidDelete:diskDelete.on,dispose(){watchDisposed=true;}}),
   async openTextDocument(file){opened++;if(holdOpen)await holdOpen;const content=(await fs.readFile(file.fsPath,'utf8')).replace(/^\uFEFF/,'');
-   const doc={uri:file,version:1,getText(range){if(!range)return content;const lines=content.split('\n');
+   const doc={uri:file,version:1,getText(range){onTextRead?.(range);if(!range)return content;const lines=content.split('\n');
     const offset=p=>lines.slice(0,p.line).reduce((a,l)=>a+l.length+1,0)+p.character;
     return content.slice(offset(range.start),offset(range.end));}};workspace.textDocuments.push(doc);return doc;}};
  const editor={selection:null,revealRange(range){this.revealed=range;}};
  const vscode={workspace,Uri:{file:uri},Range,Selection:Range,RelativePattern:class{},
   window:{registerTerminalLinkProvider(p){provider=p;return {dispose(){}};},onDidCloseTerminal:closed.on,
-   async showTextDocument(){shown++;return editor;},showWarningMessage(message){warning.push(message);return Promise.resolve();}}};
- const instrumentedFs={...fs,async open(file,...args){
+   async showTextDocument(){shown++;if(holdShow)await holdShow;return editor;},showWarningMessage(message){warning.push(message);return Promise.resolve();}}};
+ const instrumentedFs={...fs,async stat(file,...args){
+  const value=await fs.stat(file,...args);if(onStat)await onStat(file);return value;
+ },async open(file,...args){
   if(beforeInputRead && file===path.join(root,'src/a.mgn')){
    const hook=beforeInputRead;beforeInputRead=undefined;await hook({root,file});
   }
@@ -48,7 +51,7 @@ async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type
  links.attach(terminal,root,stderr,inputs,s=>{output+=s;},cols,()=>valid,workspaceRoot,launch);
  return {links,terminal,root,workspaceRoot,workspace,provider,editor,change,folders,closed,diskChange,diskCreate,diskDelete,
   get output(){return output;},get warnings(){return warning;},get opened(){return opened;},get shown(){return shown;},
-  get watchDisposed(){return watchDisposed;},set valid(v){valid=v;},set holdOpen(v){holdOpen=v;},
+  get watchDisposed(){return watchDisposed;},set valid(v){valid=v;},set holdOpen(v){holdOpen=v;},set holdShow(v){holdShow=v;},set onStat(v){onStat=v;},set onTextRead(v){onTextRead=v;},
   async ready(){await until(()=>output.includes('Mognitio compiler locations'));},
   lines(){return output.split('\r\n').filter(line=>line.startsWith('M')&&!line.startsWith('Mognitio'));},
   async link(line){return (await provider.provideTerminalLinks({terminal,line:line??this.lines().at(-1)}))[0];}};
@@ -228,4 +231,117 @@ test('an unchanged workspace alias can reuse its matching open source document',
  await h.provider.handleTerminalLink(await h.link());
  assert.equal(h.opened,0);assert.equal(h.shown,1);
  assert.deepEqual({...h.editor.selection.start},{line:0,character:2});
+});
+
+test('delete and create after the last input read prevent stale selection and report refusal',async t=>{
+ const h=await harness(t);await h.ready();const link=await h.link();let checks=0,changed=false;
+ h.onStat=async file=>{
+  if(file!==h.root || h.shown!==1 || ++checks!==2)return;
+  h.onStat=undefined;const input=path.join(h.root,'src/a.mgn');
+  await fs.rename(input,input+'.original');await fs.writeFile(input,'😀ab');changed=true;
+  h.diskDelete.fire({scheme:'file',fsPath:input});h.diskCreate.fire({scheme:'file',fsPath:input});
+ };
+ await h.provider.handleTerminalLink(link);
+ assert(changed);assert.equal(h.editor.selection,null);assert.equal(h.editor.revealed,undefined);
+ assert.match(h.warnings.at(-1),/Run the command again/);
+});
+test('a replacement change event during the final check is drained before selection',async t=>{
+ const h=await harness(t);await h.ready();const link=await h.link();let checks=0,changed=false;
+ h.onStat=async file=>{
+  if(file!==h.root || h.shown!==1 || ++checks!==2)return;
+  h.onStat=undefined;const input=path.join(h.root,'src/a.mgn');
+  await fs.rename(input,input+'.original');await fs.writeFile(input,'😀ab');changed=true;
+  h.diskChange.fire({scheme:'file',fsPath:input});
+ };
+ await h.provider.handleTerminalLink(link);
+ assert(changed);assert.equal(h.editor.selection,null);assert.equal(h.editor.revealed,undefined);
+ assert.match(h.warnings.at(-1),/Run the command again/);
+});
+test('relevant deletion is synchronous even while attachment initialization is pending',async t=>{
+ let resume;const held=new Promise(resolve=>{resume=resolve;});let entered=false;
+ const h=await harness(t,{beforeInputRead:async()=>{entered=true;await held;}});
+ await until(()=>entered);
+ h.diskDelete.fire({scheme:'file',fsPath:path.join(h.root,'src/a.mgn')});
+ const state=h.links.results.get(h.terminal);
+ assert(state.reason);assert.equal(state.root,undefined);resume();
+ await tick();assert.equal(h.output,'');
+});
+test('deletion delivered by document validation prevents the show side effect',async t=>{
+ const h=await harness(t);await h.ready();const link=await h.link();let reads=0;
+ h.onTextRead=range=>{
+  if(h.shown || range || ++reads!==2)return;
+  h.onTextRead=undefined;h.diskDelete.fire({scheme:'file',fsPath:path.join(h.root,'src/a.mgn')});
+ };
+ await h.provider.handleTerminalLink(link);
+ assert.equal(h.shown,0);assert.equal(h.editor.selection,null);assert.match(h.warnings.at(-1),/Run the command again/);
+});
+
+test('replacement events while open or show is pending stop subsequent navigation',async t=>{
+ for(const stage of ['open','show']){
+  const h=await harness(t);await h.ready();const link=await h.link();let resume;
+  const held=new Promise(resolve=>{resume=resolve;});
+  if(stage==='open')h.holdOpen=held;else h.holdShow=held;
+  const click=h.provider.handleTerminalLink(link);await until(()=>stage==='open'?h.opened===1:h.shown===1);
+  const input=path.join(h.root,'src/a.mgn');
+  await fs.rename(input,input+'.original');await fs.writeFile(input,'😀ab');
+  h.diskDelete.fire({scheme:'file',fsPath:input});h.diskCreate.fire({scheme:'file',fsPath:input});
+  resume();await click;
+  if(stage==='open')assert.equal(h.shown,0);
+  assert.equal(h.editor.selection,null);assert.equal(h.editor.revealed,undefined);
+  assert.match(h.warnings.at(-1),/Run the command again/);
+ }
+});
+test('change delivered during final document validation requires another fresh input check',async t=>{
+ const h=await harness(t);await h.ready();const link=await h.link();let reads=0,replaced=false;
+ h.onTextRead=range=>{
+  if(h.shown!==1 || range || ++reads!==2)return;
+  h.onTextRead=undefined;const input=path.join(h.root,'src/a.mgn');
+  fsSync.renameSync(input,input+'.original');fsSync.writeFileSync(input,'😀ab');replaced=true;
+  h.diskChange.fire({scheme:'file',fsPath:input});
+ };
+ await h.provider.handleTerminalLink(link);
+ assert(replaced);assert.equal(h.editor.selection,null);assert.equal(h.editor.revealed,undefined);
+ assert.match(h.warnings.at(-1),/Run the command again/);
+});
+test('unchanged delayed saves arriving during final checks remain usable after draining',async t=>{
+ const h=await harness(t);await h.ready();const link=await h.link();let checks=0,notified=false;
+ h.onStat=file=>{
+  if(file!==h.root || h.shown!==1 || ++checks!==2)return;
+  h.onStat=undefined;notified=true;h.diskChange.fire({scheme:'file',fsPath:path.join(h.root,'src/a.mgn')});
+ };
+ await h.provider.handleTerminalLink(link);
+ assert(notified);assert(h.editor.selection);assert(h.editor.revealed);assert.deepEqual(h.warnings,[]);
+ assert.equal(h.links.results.get(h.terminal).reason,undefined);
+});
+test('unrelated output notifications preserve result navigation',async t=>{
+ const h=await harness(t);await h.ready();const link=await h.link(),state=h.links.results.get(h.terminal);
+ const revision=state.revision,pending=state.pending;
+ for(const relative of ['output','src/generated.bin']){
+  const uri={scheme:'file',fsPath:path.join(h.root,relative)};
+  h.diskDelete.fire(uri);h.diskCreate.fire(uri);h.diskChange.fire(uri);
+  if(relative==='output'){assert.equal(state.revision,revision);assert.equal(state.pending,pending);}
+ }
+ await h.provider.handleTerminalLink(link);
+ assert(h.editor.selection);assert.deepEqual(h.warnings,[]);
+});
+test('deletion of input ancestors and workspace alias inputs retires synchronously',async t=>{
+ for(const relative of ['src','src/a.mgn']){
+  const h=await harness(t,{workspaceAlias:true});await h.ready();
+  h.diskDelete.fire({scheme:'file',fsPath:path.join(h.workspaceRoot,relative)});
+  const state=h.links.results.get(h.terminal);
+  assert(state.reason);assert.equal(state.root,undefined);assert.equal(state.inputNames.size,0);
+ }
+});
+
+test('a directory-only source notification during the last check requires a fresh source-set check',async t=>{
+ const h=await harness(t);await h.ready();const link=await h.link();let checks=0,created=false;
+ h.onStat=async file=>{
+  if(file!==h.root || h.shown!==1 || ++checks!==2)return;
+  h.onStat=undefined;const directory=path.join(h.root,'src/nested');
+  await fs.mkdir(directory);await fs.writeFile(path.join(directory,'b.mgn'),'0');created=true;
+  h.diskCreate.fire({scheme:'file',fsPath:directory});
+ };
+ await h.provider.handleTerminalLink(link);
+ assert(created);assert.equal(h.editor.selection,null);assert.equal(h.editor.revealed,undefined);
+ assert.match(h.warnings.at(-1),/Run the command again/);
 });

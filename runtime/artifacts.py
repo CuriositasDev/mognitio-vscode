@@ -469,7 +469,17 @@ class OutputTarget:
     def describe(self):
         return {"path": str(self.path), "parent": self.parent, "existing": self.revalidate()}
 
-    def stage(self, generated_path):
+    def protect(self, project, added, granted):
+        # Resolve each new source root even when its manifest is not usable.
+        selected = _resolved(Path(project) / "src")
+        for folder in added:
+            source = _resolved(_absolute(folder) / "src")
+            if _inside(selected, source) or _inside(source, selected):
+                raise ArtifactsError("The project's sources overlap another project")
+        folders = self.folders if granted is None else granted
+        self.revalidate(dict.fromkeys([*folders, *added]))
+
+    def stage(self, generated_path, workspace_folders=None, may_stage=None):
         if self.stage_fd is not None:
             raise ArtifactsError("An artifact has already been staged")
         source_fd = os.open(generated_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -477,7 +487,9 @@ class OutputTarget:
             before = os.fstat(source_fd)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not before.st_mode & 0o111:
                 raise ArtifactsError("Compiler output must be one executable regular file")
-            self.revalidate()
+            self.revalidate(workspace_folders)
+            if may_stage is not None and not may_stage():
+                return
             self.stage_name = ".mognitio-build-" + os.urandom(16).hex()
             os.mkdir(self.stage_name, mode=0o700, dir_fd=self.parent_fd)
             self.stage_directory_fd = os.open(self.stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,

@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {lstatSync, realpathSync, statSync} from 'node:fs';
 import {documents, ProjectState} from './projectHistory';
-import {keyOf, listInputs, sameInputs, snapshot, stamp, type Inputs, type Project} from './projectContext';
+import {keyOf, listInputs, sameInputs, snapshot, stamp, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {}
 export function chosen<T>(value: T | undefined): T {
@@ -19,19 +19,22 @@ type Item = ReturnType<typeof dirty>[number];
 
 // VS Code saves via the original URI, which may go through a workspace alias.
 // Do the final path checks in the same extension-host turn as the request.
-export function checkLocation(project: Project): void {
-  if (realpathSync.native(project.folder) !== project.root ||
-      keyOf(statSync(project.folder, {bigint:true})) !== project.key) {
-    throw new Error('The selected project changed. Select the project again.');
-  }
+export function checkLocation(state: ProjectState): void {
+  const {project} = state;
+  try {
+    if (realpathSync.native(project.folder) === project.root &&
+        keyOf(statSync(project.folder, {bigint:true})) === project.key) return;
+  } catch { /* An inaccessible root also breaks continuity. */ }
+  state.history.forget();
+  throw new Error('The selected project changed. Select the project again.');
 }
 
-function checkSaveTarget(project: Project, item: Item, expected: string): void {
-  checkLocation(project);
+function checkSaveTarget(state: ProjectState, item: Item, expected: string): void {
+  checkLocation(state);
   const file = item.doc.uri.fsPath;
   const st = lstatSync(file, {bigint:true});
   if (item.doc.uri.scheme !== 'file' || !st.isFile() || stamp(st) !== expected ||
-      realpathSync.native(file) !== path.join(project.root,item.name)) {
+      realpathSync.native(file) !== path.join(state.project.root,item.name)) {
     throw new Error('The save destination changed. Review ' + item.name + ' before retrying.');
   }
 }
@@ -47,7 +50,8 @@ function report(saved: Set<string>, pending: Item[]): string {
 }
 
 export async function prepareInputs(state: ProjectState, guard: () => void,
-  validate: (saved: boolean) => Promise<void>, initialRevision: number, saved = new Set<string>()): Promise<Inputs> {
+  validate: (saved: boolean) => Promise<() => boolean>, initialRevision: number,
+  saved = new Set<string>()): Promise<Inputs & {current: () => boolean}> {
   const root = state.project.root;
   let changed = initialRevision !== state.revision;
   try {
@@ -70,26 +74,34 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
           'Save the selected project inputs?', {modal:true, detail}, action));
       }
       guard();
+      // Save notifications span the operation, but stamps belong to this approval only.
+      const accounted = new Set<string>();
       for (const item of items) {
-        if (item.doc.isDirty) await validate(false);
-        const current = await listInputs(root);
-        guard();
+        let current: Map<string,string>;
+        for (;;) {
+          const valid = item.doc.isDirty ? await validate(false) : undefined;
+          current = await listInputs(root);
+          guard();
+          if (!valid || valid()) break;
+        }
         if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version)) {
           changed = true; continue confirm;
         }
         // Auto Save can finish for any approved document while a modal is open.
         for (const approved of items) {
-          if (!approved.doc.isDirty && !saved.has(approved.name) && current.has(approved.name)) {
+          if (!approved.doc.isDirty && !accounted.has(approved.name) && current.has(approved.name)) {
             stamps.set(approved.name, current.get(approved.name)!);
+            accounted.add(approved.name);
             saved.add(approved.name);
           }
         }
         if (!sameInputs(stamps,current)) {changed = true; continue confirm;}
         if (!item.doc.isDirty) {saved.add(item.name); continue;}
-        checkSaveTarget(state.project,item,stamps.get(item.name)!);
+        checkSaveTarget(state,item,stamps.get(item.name)!);
         // Do not yield between the last document checks and save().
         if (!await item.doc.save()) throw new Error('Save failed or was cancelled: ' + item.name);
         saved.add(item.name);
+        accounted.add(item.name);
         guard();
         const after = await listInputs(root);
         if (!after.has(item.name)) throw new Error('The saved input disappeared: ' + item.name);
@@ -100,7 +112,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         }
         stamps = after;
       }
-      await validate(true);
+      const current = await validate(true);
       guard();
       if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
       const latest = await listInputs(root);
@@ -108,7 +120,8 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const inputs = await snapshot(root, latest);
       guard();
       if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
-      return inputs;
+      if (!current()) continue;
+      return {...inputs,current};
     }
   } catch (e) {
     if (e instanceof Cancelled && !saved.size) throw e;

@@ -13,7 +13,7 @@ interface Result {
   terminal: vscode.Terminal; id: string; generation: number; root?: string; rootIdentity?: string;
   inputs?: Input[]; targets?: Target[]; rows: Map<string, Row>; watchers: vscode.Disposable[];
   valid?: () => boolean; write?: (text: string) => void; cols?: number; ascii: boolean;
-  workspaceRoot?: string; pending?: Promise<void>; pendingUris: Set<string>;
+  workspaceRoot?: string; pending?: Promise<void>; inputNames: Set<string>; revision: number;
   reason?: string; timer?: ReturnType<typeof setTimeout>;
 }
 interface Link extends vscode.TerminalLink {terminal: vscode.Terminal; key: string; generation: number}
@@ -49,13 +49,14 @@ export class ProjectLinks implements vscode.Disposable {
     this.close(terminal);
     if (this.disposed || !vscode.workspace.isTrusted || !valid()) return;
     const state: Result = {terminal, id: randomBytes(5).toString('hex'), generation: 0,
-      root: path.resolve(root), rootIdentity: launch.key, valid, write, cols, rows: new Map(), watchers: [], ascii: false, pendingUris: new Set(),
+      root: path.resolve(root), rootIdentity: launch.key, valid, write, cols, rows: new Map(), watchers: [], ascii: false,
+      inputNames: new Set(inputs.keys()), revision: 0,
       workspaceRoot: path.resolve(workspaceRoot ?? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root))?.uri.fsPath ?? root)};
     this.results.set(terminal, state);
     // Subscribe before the first asynchronous observation, including attachment initialization.
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(state.root!), '**/*'));
-    state.watchers.push(watcher, watcher.onDidChange(uri => this.diskChanged(state, uri)),
-      watcher.onDidCreate(uri => this.diskChanged(state, uri)), watcher.onDidDelete(uri => this.diskChanged(state, uri)));
+    state.watchers.push(watcher, watcher.onDidChange(uri => this.diskChanged(state, uri, 'change')),
+      watcher.onDidCreate(uri => this.diskChanged(state, uri, 'create')), watcher.onDidDelete(uri => this.diskChanged(state, uri, 'delete')));
     void this.initialize(state, stderr, inputs, new Map(launch.stamps)).catch(() => this.retire(state, 'The compiler inputs could not be verified.'));
   }
 
@@ -80,14 +81,8 @@ export class ProjectLinks implements vscode.Disposable {
     }
     if (!this.current(state)) return;
     state.inputs = records;
-    for (const changed of state.pendingUris) if (!records.some(record => path.join(root, record.name) === changed) &&
-      (changed === path.join(root, 'src') || changed.startsWith(path.join(root, 'src') + path.sep))) {
-      this.retire(state, 'The compiler source collection changed.'); return;
-    }
-    state.pendingUris.clear();
     state.targets = targets.map(diagnostic => this.target(diagnostic));
-    if (!await this.check(state)) return;
-    if (state.cols !== undefined) this.render(state);
+    await this.guarded(state, state.generation, () => {if (state.cols !== undefined) this.render(state);});
   }
 
   private target(d: CompilerLocation): Target {
@@ -129,18 +124,29 @@ export class ProjectLinks implements vscode.Disposable {
     }
   }
 
-  private diskChanged(state: Result, uri: vscode.Uri): void {
+  private diskChanged(state: Result, uri: vscode.Uri, kind: 'change' | 'create' | 'delete'): void {
     if (!state.root || uri.scheme !== 'file') return;
-    const name = path.resolve(uri.fsPath), root = state.root;
-    if (!state.inputs) {state.pendingUris.add(name); return;}
-    const isSource = name === path.join(root, 'src') || name.startsWith(path.join(root, 'src') + path.sep);
-    const known = state.inputs.some(input => path.join(root, input.name) === name);
-    if (!known && name !== root) {
-      if (isSource) this.retire(state, 'The compiler source collection changed.');
-      return;
+    const root = state.root;
+    const relative = [root, state.workspaceRoot!].map(base => path.relative(base, uri.fsPath))
+      .find(name => name === '' || name === 'mognitio.toml' || name === 'src' || name.startsWith('src/'));
+    if (relative === undefined) return;
+    const known = state.inputNames.has(relative);
+    const ancestor = relative === '' || [...state.inputNames].some(name => name.startsWith(relative + '/'));
+    const source = relative.startsWith('src/') && relative.endsWith('.mgn');
+    const sourceTree = relative === 'src' || relative.startsWith('src/');
+    if (!known && !ancestor && !sourceTree) return;
+    state.revision++;
+    // Deletion is evidence of lost continuity, even if a replacement has equal
+    // bytes or initialization has not finished collecting its input records.
+    if (kind === 'delete' && (known || ancestor || source)) {
+      this.retire(state, 'The project inputs were removed or replaced.'); return;
     }
-    // Save notifications can arrive after attachment. An unchanged full identity
-    // is harmless; a changed-back write still has a different ctime or inode.
+    if (!known && !ancestor && source) {
+      this.retire(state, 'The compiler source collection changed.'); return;
+    }
+    if (!state.inputs) return; // Initialization checks the full set before rendering.
+    // A delayed save notification with the original full identity is harmless.
+    // Navigation must also observe this newly queued work before any side effect.
     state.pending = (state.pending ?? Promise.resolve()).then(async () => {await this.check(state);})
       .catch(() => {this.retire(state, 'The compiler inputs could not be verified.');});
   }
@@ -194,6 +200,26 @@ export class ProjectLinks implements vscode.Disposable {
     } catch {this.retire(state, 'The project inputs no longer match this result.'); return false;}
   }
 
+  private async guarded<T>(state: Result, generation: number, action: (revision: number) => T,
+                           verify?: () => boolean): Promise<{value: T} | undefined> {
+    while (this.current(state) && state.generation === generation) {
+      const pending = state.pending;
+      await pending;
+      if (!this.current(state) || state.generation !== generation) return;
+      if (pending !== state.pending) continue;
+      const revision = state.revision;
+      if (!await this.check(state) || !this.current(state) || state.generation !== generation) return;
+      if (pending !== state.pending || revision !== state.revision) continue;
+      if (verify && !verify()) {
+        this.retire(state, 'The document no longer matches this result.'); return;
+      }
+      if (!this.current(state) || state.generation !== generation) return;
+      // Synchronous document validation may itself deliver a notification.
+      if (state.revision !== revision) continue;
+      return {value: action(revision)};
+    }
+  }
+
   resize(terminal: vscode.Terminal, cols: number): void {
     const state = this.results.get(terminal);
     if (!state || !Number.isSafeInteger(cols) || cols < 1 || state.cols === cols) return;
@@ -207,9 +233,7 @@ export class ProjectLinks implements vscode.Disposable {
     state.timer = setTimeout(() => {
       state.timer = undefined;
       const generation = state.generation;
-      void this.check(state).then(valid => {
-        if (valid && state.generation === generation && state.targets) this.render(state);
-      }).catch(() => this.retire(state, 'The compiler inputs could not be verified.'));
+      void this.guarded(state, generation, () => this.render(state)).catch(() => this.retire(state, 'The compiler inputs could not be verified.'));
     }, 25);
   }
 
@@ -259,26 +283,32 @@ export class ProjectLinks implements vscode.Disposable {
       void vscode.window.showWarningMessage('Mognitio: ' + reason + (state.reason && vscode.workspace.isTrusted ? ' Run the command again.' : ''));
     };
     if (!this.current(state) || link.generation !== state.generation) {refuse(); return;}
-    await state.pending;
     const row = state.rows.get(link.key), generation = state.generation;
-    if (!row || row.generation !== generation || !await this.check(state)) {refuse(); return;}
+    if (!row || row.generation !== generation) {refuse(); return;}
     const target = state.targets?.[row.target], root = state.root;
-    if (!target || !root || !this.current(state) || state.generation !== generation) {refuse(); return;}
+    if (!target || !root) {refuse(); return;}
     try {
-      const existing = vscode.workspace.textDocuments.find(doc => doc.uri.scheme === 'file' &&
-        [root,state.workspaceRoot!].some(base => doc.uri.fsPath === path.join(base,target.file)));
-      const document = existing ?? await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, target.file)));
-      const version = document.version;
-      if (!await this.check(state) || !this.current(state) || state.generation !== generation) {refuse(); return;}
+      const opened = await this.guarded(state, generation, () => {
+        const existing = vscode.workspace.textDocuments.find(doc => doc.uri.scheme === 'file' &&
+          [root,state.workspaceRoot!].some(base => doc.uri.fsPath === path.join(base,target.file)));
+        return existing ?? vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, target.file)));
+      });
+      if (!opened) {refuse(); return;}
+      const document = await opened.value, version = document.version;
       const record = state.inputs?.find(input => input.name === target.file);
       const range = new vscode.Range(target.span.start.line, target.span.start.character, target.span.end.line, target.span.end.character);
-      if (!record || document.version !== version || digest(document.getText()) !== record.textHash ||
-          digest(document.getText(range)) !== target.selectedHash) {this.retire(state, 'The document no longer matches this result.'); refuse(); return;}
-      const editor = await vscode.window.showTextDocument(document);
-      if (!await this.check(state) || !this.current(state) || state.generation !== generation || document.version !== version ||
-          digest(document.getText()) !== record.textHash) {refuse(); return;}
-      editor.selection = new vscode.Selection(range.start, range.end);
-      editor.revealRange(range);
+      const verify = () => !!record && document.version === version && digest(document.getText()) === record.textHash &&
+        digest(document.getText(range)) === target.selectedHash;
+      const shown = await this.guarded(state, generation, () => vscode.window.showTextDocument(document), verify);
+      if (!shown) {refuse(); return;}
+      const editor = await shown.value;
+      const selected = await this.guarded(state, generation, revision => {
+        editor.selection = new vscode.Selection(range.start, range.end);
+        if (!this.current(state) || state.generation !== generation || state.revision !== revision) return false;
+        editor.revealRange(range);
+        return true;
+      }, verify);
+      if (!selected?.value) refuse();
     } catch {this.retire(state, 'The source could not be verified or opened.'); refuse();}
   }
 
@@ -296,7 +326,7 @@ export class ProjectLinks implements vscode.Disposable {
     if (state.timer) clearTimeout(state.timer);
     state.timer = undefined;
     for (const watcher of state.watchers.splice(0)) watcher.dispose();
-    state.pendingUris.clear(); state.workspaceRoot = undefined;
+    state.inputNames.clear(); state.workspaceRoot = undefined;
     state.root = undefined; state.rootIdentity = undefined; state.inputs = undefined; state.targets = undefined;
     state.valid = undefined; state.write = undefined;
   }
