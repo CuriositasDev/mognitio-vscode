@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
 import {constants} from 'node:fs';
-import {inputBytes, keyOf, listInputs, manifest, type ManifestObserver, stamp} from './projectContext';
+import {inputBytes, keyOf, listInputs, manifest, type ManifestObserver, relativeInput, stamp} from './projectContext';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {CompilerLocation, SourceSpan, digest, fragments, parseCompilerDiagnostics} from './projectLinkData';
@@ -97,7 +97,20 @@ export class ProjectLinks implements vscode.Disposable {
     if (state.workspaceRoot && state.rootIdentity) return this.manifestFor?.(state.workspaceRoot,state.rootIdentity);
   }
 
+  private manifestUnavailable(state: Result): void {
+    this.loseMembership(state, 'The project manifest was removed or replaced.', 'manifest');
+  }
+
   private async readInput(state: Result, root: string, name: string): Promise<Input> {
+    try {return await this.readRecord(state,root,name);}
+    catch (error) {
+      // A later scan can see a restored manifest. Keep the original failure.
+      if (name === manifest && (error as NodeJS.ErrnoException)?.code) this.manifestUnavailable(state);
+      throw error;
+    }
+  }
+
+  private async readRecord(state: Result, root: string, name: string): Promise<Input> {
     let current = root;
     const parts = name.split('/');
     for (let i = 0; i < parts.length; i++) {
@@ -120,10 +133,7 @@ export class ProjectLinks implements vscode.Disposable {
     if (uri.scheme !== 'file') return;
     for (const state of this.results.values()) {
       if (!state.root) continue;
-      const input = [state.root, state.workspaceRoot!].some(root => {
-        const relative = path.relative(root, uri.fsPath);
-        return relative === 'mognitio.toml' || (relative.startsWith('src/') && relative.endsWith('.mgn'));
-      });
+      const input = relativeInput({root:state.root,folder:state.workspaceRoot!},uri.fsPath);
       if (input) {
         this.retire(state, 'The project inputs were edited, removed, or replaced.');
       }
@@ -146,7 +156,7 @@ export class ProjectLinks implements vscode.Disposable {
     // bytes or initialization has not finished collecting its input records.
     if (kind === 'delete' && (known || ancestor || source)) {
       if (relative === '') this.loseMembership(state, 'The project root or workspace alias was removed.');
-      else if (relative === manifest) this.loseMembership(state, 'The project manifest was removed or replaced.', 'manifest');
+      else if (relative === manifest) this.manifestUnavailable(state);
       else this.retire(state, 'The project inputs were removed or replaced.');
       return;
     }
@@ -202,7 +212,7 @@ export class ProjectLinks implements vscode.Disposable {
     try {
       const root = state.root;
       if (!await this.checkProject(state)) return false;
-      const names = await listInputs(root);
+      const names = await listInputs(root,() => this.manifestUnavailable(state));
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
         throw Error('Changed source set');
       }
@@ -211,10 +221,14 @@ export class ProjectLinks implements vscode.Disposable {
         const observed = await this.readInput(state, root, record.name);
         if (!this.current(state)) return false;
         if (observed.identity !== record.identity || observed.hash !== record.hash) throw Error('Changed input');
-        for (const document of vscode.workspace.textDocuments) {
-          if (document.uri.scheme === 'file' && [root,state.workspaceRoot!].some(base => path.resolve(document.uri.fsPath) === path.join(base, record.name)) &&
-              this.documentChanged(state,record,document)) throw Error('Changed document');
-        }
+      }
+      // Resolve alternate editor paths once per document, not once per input.
+      const records = new Map(state.inputs.map(record => [record.name,record]));
+      for (const document of vscode.workspace.textDocuments) {
+        if (document.uri.scheme !== 'file') continue;
+        const name = relativeInput({root,folder:state.workspaceRoot!},document.uri.fsPath);
+        const record = name && records.get(name);
+        if (record && this.documentChanged(state,record,document)) throw Error('Changed document');
       }
       return await this.checkProject(state);
     } catch {await this.inputFailure(state, 'The project inputs no longer match this result.'); return false;}
@@ -334,7 +348,7 @@ export class ProjectLinks implements vscode.Disposable {
     try {
       const opened = await this.guarded(state, generation, () => {
         const existing = vscode.workspace.textDocuments.find(doc => doc.uri.scheme === 'file' &&
-          [root,state.workspaceRoot!].some(base => doc.uri.fsPath === path.join(base,target.file)));
+          relativeInput({root,folder:state.workspaceRoot!},doc.uri.fsPath) === target.file);
         return existing ?? vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, target.file)));
       });
       if (!opened) {refuse(); return;}

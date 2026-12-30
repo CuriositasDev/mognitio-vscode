@@ -5,7 +5,12 @@ const {parse}: {parse: typeof ParseToml} = require('smol-toml');
 import {conflicts, contains} from './policy';
 
 export const manifest = 'mognitio.toml';
-export type ManifestObserver = (text: string | Promise<string>) => void;
+// A skipped diagnostic read resolves without text. A failed read rejects.
+export type ManifestObserver = (text: string | Promise<string | undefined>) => void;
+export interface ManifestTracking {
+  observeManifest: ManifestObserver;
+  manifestUnavailable: () => void;
+}
 
 // Register the read before yielding. Even a result rejected by a later stamp
 // or content check is evidence for the project's entry history.
@@ -56,11 +61,18 @@ export function keyOf(st: BigIntStats): string {return st.dev + ':' + st.ino;}
 export function stamp(st: BigIntStats): string {
   return [keyOf(st), st.size, st.ctimeNs, st.mtimeNs, st.mode, st.nlink].join(':');
 }
-export function relativeInput(p: Project, file: string): string | undefined {
-  for (const root of [p.folder, p.root]) {
-    if (file === path.join(root, manifest)) return manifest;
-    if (file.endsWith('.mgn') && contains(path.join(root, 'src'), file)) return path.relative(root, file);
-  }
+function inputName(root: string, file: string): string | undefined {
+  if (file === path.join(root,manifest)) return manifest;
+  if (file.endsWith('.mgn') && contains(path.join(root,'src'),file)) return path.relative(root,file);
+}
+
+// Direct names also cover deleted inputs. Other editor URIs may name the
+// same input through a directory alias outside the workspace folder list.
+export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): string | undefined {
+  const direct = inputName(p.folder,file) ?? inputName(p.root,file);
+  if (direct) return direct;
+  try {return inputName(p.root,realpathSync.native(file));}
+  catch {return undefined;}
 }
 export function missing(e: unknown): boolean {return (e as NodeJS.ErrnoException)?.code === 'ENOENT';}
 
@@ -79,6 +91,17 @@ export function resolveFolder(folder: string): Project | undefined {
       return {folder,root,key,source};
     }
   } catch {return undefined;}
+}
+
+export type ProtectedFolder = Pick<Project,'folder'|'root'|'source'|'sourceKey'> & {manifest: string};
+
+// Resolve the addition in the same turn as discovery. Only an absent entry
+// can use the unresolved basename. A dangling link is not an absent entry.
+export function captureProtection(project: Project): ProtectedFolder {
+  const {folder,root,source,sourceKey} = project;
+  if (!sourceKey && lstatSync(source,{throwIfNoEntry:false})) throw new Error('Cannot resolve ' + source);
+  const file = path.join(root,manifest);
+  return {folder,root,source,sourceKey,manifest:lstatSync(file,{throwIfNoEntry:false}) ? realpathSync.native(file) : file};
 }
 
 export type Exclusion = {project: Project; reason: 'manifest' | 'overlap'; message: string};
@@ -125,11 +148,11 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
   return {projects,problems,observed,current};
 }
 
-export async function listInputs(root: string): Promise<Map<string,string>> {
-  return (await inspectInputs(root)).stamps;
+export async function listInputs(root: string, unavailable?: () => void): Promise<Map<string,string>> {
+  return (await inspectInputs(root,unavailable)).stamps;
 }
 
-export async function inspectInputs(root: string) {
+export async function inspectInputs(root: string, unavailable?: () => void) {
   const stamps = new Map<string,string>();
   const directories = new Map<string,string | undefined>();
   const add = async (name: string) => {
@@ -153,7 +176,7 @@ export async function inspectInputs(root: string) {
       else if (entry.name.endsWith('.mgn')) await add(child);
     }
   };
-  await add(manifest);
+  try {await add(manifest);} catch (error) {unavailable?.(); throw error;}
   await visit('src');
   // A file stamp covers edits and a directory stamp covers additions and
   // removals. Do no traversal or content reads in the final save turn.
@@ -161,6 +184,7 @@ export async function inspectInputs(root: string) {
     for (const records of [directories, stamps]) {
       for (const [name, expected] of records) {
         const st = lstatSync(path.join(root,name),{bigint:true,throwIfNoEntry:false});
+        if (name === manifest && (!st?.isFile() || st.nlink !== 1n)) unavailable?.();
         if ((st && stamp(st)) !== expected) return false;
       }
     }
@@ -172,16 +196,17 @@ export async function inspectInputs(root: string) {
 export function sameInputs(a: Map<string,string>, b: Map<string,string>): boolean {
   return a.size === b.size && [...a].every(([file, value]) => b.get(file) === value);
 }
-export async function snapshot(root: string, stamps: Map<string,string>, observe?: ManifestObserver): Promise<Inputs> {
+export async function snapshot(root: string, stamps: Map<string,string>, tracking: ManifestTracking): Promise<Inputs> {
   const files = new Map<string,Buffer>();
   for (const [name, expected] of stamps) {
-    const fd = await fs.open(path.join(root, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const fd = await fs.open(path.join(root, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      .catch(error => {if (name === manifest) tracking.manifestUnavailable(); throw error;});
     try {
       if (stamp(await fd.stat({bigint:true})) !== expected) throw new Error('Changed input: ' + name);
-      files.set(name, await inputBytes(name,fd.readFile(),observe));
+      files.set(name, await inputBytes(name,fd.readFile(),tracking.observeManifest));
       if (stamp(await fd.stat({bigint:true})) !== expected) throw new Error('Changed input: ' + name);
     } finally {await fd.close();}
   }
-  if (!sameInputs(stamps, await listInputs(root))) throw new Error('Project inputs changed. Retry the command.');
+  if (!sameInputs(stamps, await listInputs(root,tracking.manifestUnavailable))) throw new Error('Project inputs changed. Retry the command.');
   return {files, stamps};
 }

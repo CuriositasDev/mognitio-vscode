@@ -6,6 +6,10 @@
 - Review unsaved inputs, pass literal arguments, stop a running operation and confirm output replacement.
 - Navigate from verified compiler locations and messages in the result terminal to the exact source range.
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
+- Revoke approvals when a manifest disappears during a read or a different entry follows an incomplete manifest. Keep diagnostic size limits separate from command approval.
+- Include project files opened through alternate directory paths. Refuse ambiguous saves and recheck the path before writing.
+- Remember the protected paths seen when a workspace folder was added, even if its alias later moves.
+- Recognize Auto Save during final validation and preserve input approval across unrelated workspace changes. Stop with a retry message if the source tree keeps changing.
 - Stop an approved build if a compiler link detects manifest deletion or a temporary workspace change introduces overlapping sources, even with no editor open.
 - Keep an unsaved project entry selected across repeated diagnostic checks. Ignore unrelated manifest changes and recheck protection after folder removal.
 - Recheck project and source folder aliases and the full input list before saving. Ask again after external edits and remove auto-saved files from the unsaved list.

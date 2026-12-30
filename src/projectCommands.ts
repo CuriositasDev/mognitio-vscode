@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import {randomUUID} from 'node:crypto';
 import {constants, promises as fs} from 'node:fs';
 import {unsupportedEnvironment} from './policy';
-import {discover, type Exclusion, keyOf, listInputs, Project, resolveFolder, sameInputs, ubuntu} from './projectContext';
+import {captureProtection, discover, type Exclusion, keyOf, listInputs, Project, resolveFolder, sameInputs, ubuntu} from './projectContext';
 import {documents, InputReview, ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
@@ -44,23 +44,30 @@ export class ProjectCommands {
 
   foldersChanged(event: vscode.WorkspaceFoldersChangeEvent): void {
     this.workspaceGeneration++;
-    // Send a complete snapshot so a removed alias is never needed to
-    // resolve the remaining protected areas. Keep additions for overlap checks.
-    for (const task of this.active.values()) {
-      if (!task.publishing || !task.supervisor) continue;
-      try {
-        void task.supervisor.protect(event.added.map(f => f.uri.fsPath),folders()).catch(task.cancel);
-      } catch {task.cancel();}
-    }
     for (const removed of event.removed) {
       const prior = this.roots.get(removed.uri.fsPath);
       if (prior) this.lostRoot(prior);
     }
-    // Inspect this exact snapshot before a second event can undo an overlap.
-    // Project commands can be active without an editor or a language server.
-    if (vscode.workspace.isTrusted && !this.closed) {
-      const local = (vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file' && !f.uri.authority);
-      this.inspectWorkspace(local.map(f => f.uri.fsPath));
+    if (!vscode.workspace.isTrusted || this.closed) {this.revoke(); return;}
+    // Observe every addition synchronously, even without a language server.
+    // Preserve that evidence separately from the live workspace list.
+    const local = (vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file' && !f.uri.authority);
+    const {observed} = this.inspectWorkspace(local.map(f => f.uri.fsPath));
+    const publishing = [...this.active.values()].filter(t => t.publishing);
+    if (!publishing.length) return;
+    try {
+      const paths = folders();
+      const added = event.added.map(f => {
+        const project = observed.find(p => p?.folder === f.uri.fsPath);
+        if (!project) throw new Error('Cannot resolve ' + f.uri.fsPath);
+        return captureProtection(project);
+      });
+      for (const task of publishing) void task.supervisor?.protect(added,paths).catch(task.cancel);
+    } catch (error) {
+      for (const task of publishing) {
+        task.failure ??= 'Cannot verify the protected workspace areas. ' + String(error);
+        task.cancel();
+      }
     }
   }
 
@@ -218,10 +225,10 @@ export class ProjectCommands {
     const initialRevision = state.revision;
     const saved = new Set<string>();
     state.saved = saved;
-    const review = new InputReview(state.observeManifest);
+    const review = new InputReview(state);
     state.review = review;
     checkLocation(state);
-    if (review.reset(await listInputs(root))) state.revision++;
+    if (review.reset(await listInputs(root,state.manifestUnavailable))) state.revision++;
     const {history} = state;
     const verifyRoot = async () => {
       for (;;) {
@@ -251,6 +258,7 @@ export class ProjectCommands {
     const id = randomUUID();
     const sup = task.supervisor = new ProjectSupervisor(this.extensionPath,root,id, reason => {
       if (reason === 'root') this.lostRoot(project);
+      else if (reason === 'manifest') this.lostRoot(project,'The project manifest became unavailable. Select the project again.');
       else state.forgetEntry();
     });
     const cli = await sup.inspectCli(cliPath,folders()).catch(error => {
@@ -325,7 +333,6 @@ export class ProjectCommands {
             checkSelection();
             checkLocation(state);
             if (!current()) continue;
-            task.publishing = true;
             return folders();
           }
         };
@@ -346,12 +353,18 @@ export class ProjectCommands {
         executing = true;
         const membership = this.workspaceGeneration;
         const launch = validation(true);
+        let inputsChanged = false;
         const result = await sup.execute({...launch,command,args,inputs:snapshot.files},{
           beforeLaunch: () => {
             checkSelection();
             checkLocation(state);
-            return snapshot.current() && !review.changed && !tracking.changed &&
-              state.revision === revision && ![...documents(project).values()].some(doc => doc.isDirty);
+            inputsChanged = review.changed || tracking.changed || state.revision !== revision ||
+              [...documents(project).values()].some(doc => doc.isDirty);
+            const allowed = snapshot.current() && !inputsChanged;
+            // Capture additions throughout compilation, including any that
+            // disappear before the supervisor asks to stage the output.
+            if (allowed && command === 'build') task.publishing = true;
+            return allowed;
           },
           started: () => {
             state.review = undefined;
@@ -375,7 +388,7 @@ export class ProjectCommands {
         if (result.status === 'retry' && result.workspaceFolder && !removed(result.workspaceFolder,membership,launch)) {
           throw new Error(result.error ?? 'Cannot verify a workspace folder.');
         }
-        return {snapshot,tracking,result};
+        return {snapshot,tracking,result,revision,inputsChanged};
       };
       let run = await attempt();
       while (run.result.status === 'retry') {
@@ -384,9 +397,9 @@ export class ProjectCommands {
         checkSelection();
         checkLocation(state);
         report('Reviewing changed inputs');
-        // A stale folder check alone does not invalidate input approval.
-        // prepareInputs still checks every intervening edit and save.
-        if (!run.result.workspaceFolder) approvedRevision = -1;
+        // Retry stale workspace checks against the approved revision.
+        // The next pass still compares every file, edit and pending save.
+        approvedRevision = run.inputsChanged ? -1 : run.revision;
         run = await attempt();
       }
       const {snapshot,tracking,result} = run;
@@ -402,7 +415,7 @@ export class ProjectCommands {
       }
       if (result.confirmedStderr && terminal.available && !this.closed && !tracking.changed && !state.disposed &&
           vscode.workspace.isTrusted && ![...documents(project).values()].some(d => d.isDirty)) {
-        const unchanged = await listInputs(root).then(now => sameInputs(now,tracking.stamps),() => false);
+        const unchanged = await listInputs(root,state.manifestUnavailable).then(now => sameInputs(now,tracking.stamps),() => false);
         if (unchanged && terminal.available && !tracking.changed && !state.disposed && !this.closed) {
           links.attach(terminal.terminal,root,result.confirmedStderr,snapshot.files,terminal.write,terminal.cols,
             () => !tracking.changed && vscode.workspace.isTrusted,folder,{key,stamps:snapshot.stamps});

@@ -272,6 +272,112 @@ class ArtifactsTests(unittest.TestCase):
         self.assertIsNotNone(target.publish(refresh))
         self.assertTrue(target.path.exists())
 
+    def test_captured_protected_addition_survives_alias_retarget(self):
+        project = self.root / "project"
+        (project / "src").mkdir(parents=True)
+        independent = self.root / "independent"
+        (independent / "src").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(project, target_is_directory=True)
+        source_info = (project / "src").stat()
+        snapshot = {"folder": str(alias), "root": str(project), "source": str(project / "src"),
+                    "sourceKey": f"{source_info.st_dev}:{source_info.st_ino}",
+                    "manifest": str(project / "mognitio.toml")}
+        targets = [self.target(project / name) for name in ("src/output", "mognitio.toml")]
+        alias.unlink()
+        alias.symlink_to(independent, target_is_directory=True)
+        for target in targets:
+            with self.subTest(path=target.path), mock.patch.object(
+                    a, "_workspace_path", side_effect=AssertionError("Captured alias was resolved")):
+                with self.assertRaises(a.ArtifactsError):
+                    target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+            self.assertFalse(target.path.exists())
+
+    def test_captured_independent_addition_does_not_follow_retargeted_alias(self):
+        project = self.root / "project"
+        (project / "src").mkdir(parents=True)
+        independent = self.root / "independent"
+        (independent / "src").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(independent, target_is_directory=True)
+        source_info = (independent / "src").stat()
+        snapshot = {"folder": str(alias), "root": str(independent), "source": str(independent / "src"),
+                    "sourceKey": f"{source_info.st_dev}:{source_info.st_ino}",
+                    "manifest": str(independent / "mognitio.toml")}
+        targets = [self.target(project / name) for name in ("src/output", "mognitio.toml")]
+        alias.unlink()
+        alias.symlink_to(project, target_is_directory=True)
+        for target in targets:
+            with self.subTest(path=target.path), mock.patch.object(
+                    a, "_workspace_path", side_effect=AssertionError("Captured alias was resolved")):
+                target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+            self.publish(target)
+            self.assertEqual(target.path.read_bytes(), self.generated.read_bytes())
+
+    def test_captured_removed_dangling_alias_is_not_reread(self):
+        independent = self.root / "independent"
+        independent.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(independent, target_is_directory=True)
+        snapshot = {"folder": str(alias), "root": str(independent), "source": str(independent / "src"),
+                    "manifest": str(independent / "mognitio.toml")}
+        target = self.target()
+        independent.rename(self.root / "moved")
+        with mock.patch.object(a, "_workspace_path", side_effect=AssertionError("Captured alias was resolved")):
+            target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+        self.publish(target)
+        self.assertTrue(target.path.exists())
+
+    def test_captured_source_identity_protects_renamed_directory(self):
+        project = self.root / "project"
+        source = project / "src"
+        source.mkdir(parents=True)
+        source_info = source.stat()
+        snapshot = {"folder": str(project), "root": str(project), "source": str(source),
+                    "sourceKey": f"{source_info.st_dev}:{source_info.st_ino}",
+                    "manifest": str(project / "mognitio.toml")}
+        moved = self.root / "moved-source"
+        source.rename(moved)
+        target = self.target(moved / "output")
+        with self.assertRaises(a.ArtifactsError):
+            target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+        self.assertFalse(target.path.exists())
+
+    def test_captured_addition_preserves_lexical_protection(self):
+        independent = self.root / "independent"
+        (independent / "src").mkdir(parents=True)
+        project = self.root / "project"
+        (project / "src").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(independent, target_is_directory=True)
+        snapshot = {"folder": str(alias), "root": str(independent), "source": str(independent / "src"),
+                    "manifest": str(independent / "mognitio.toml")}
+        alias.unlink()
+        alias.symlink_to(project, target_is_directory=True)
+        target = self.target(alias / "src/output")
+        with self.assertRaises(a.ArtifactsError):
+            target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+
+    def test_captured_addition_preserves_source_overlap_check(self):
+        nested = self.workspace / "src/nested"
+        nested.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(self.workspace, target_is_directory=True)
+        snapshot = {"folder": str(alias), "root": str(self.workspace), "source": str(nested),
+                    "manifest": str(self.workspace / "mognitio.toml")}
+        alias.unlink()
+        alias.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(a.ArtifactsError, "overlaps"):
+            self.target().protect(str(self.workspace), [snapshot], [str(self.workspace)])
+
+    def test_captured_addition_rejects_incomplete_snapshot(self):
+        target = self.target()
+        for snapshot in (str(self.workspace), {}, {"folder": str(self.workspace), "root": str(self.workspace),
+                "source": str(self.workspace / "src"), "manifest": str(self.workspace / "mognitio.toml"),
+                "sourceKey": "invalid"}):
+            with self.subTest(snapshot=snapshot), self.assertRaises(a.ArtifactsError):
+                target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+
     def test_staging_rejects_nonexecutable_file(self):
         self.generated.chmod(0o644)
         with self.assertRaises(a.ArtifactsError):

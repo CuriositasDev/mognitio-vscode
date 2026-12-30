@@ -1,5 +1,6 @@
 import {spawn, execFile, ChildProcessWithoutNullStreams} from 'node:child_process';
 import {join} from 'node:path';
+import type {ProtectedFolder} from './projectContext';
 import {promisify} from 'node:util';
 
 export type ProjectCommand = 'run' | 'test' | 'build';
@@ -62,7 +63,7 @@ export class ProjectSupervisor {
   private closeResolve!: () => void;
 
   constructor(extensionPath: string, readonly root: string, readonly operationId: string,
-              private invalidated?: (reason: 'root' | 'entry') => void) {
+              private invalidated?: (reason: 'root' | 'entry' | 'manifest') => void) {
     this.exited = new Promise(resolve => this.closeResolve = resolve);
     this.child = spawn('/usr/bin/python3', ['-I', '-B', join(extensionPath, 'runtime', 'supervisor.py'), root, operationId],
       {stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true});
@@ -128,7 +129,7 @@ export class ProjectSupervisor {
 
   endInput(): void {void this.request('eof', {}).catch(() => {});}
 
-  protect(added: string[], workspaceFolders: string[]): Promise<void> {
+  protect(added: ProtectedFolder[], workspaceFolders: string[]): Promise<void> {
     return this.request('protect', {added,workspaceFolders});
   }
 
@@ -186,7 +187,7 @@ export class ProjectSupervisor {
           task.reject(new WorkspaceFolderError(message.error,message.workspaceFolder));
         } else if (message.error) task.reject(new Error(message.error));
         else task.resolve(message.result);
-      } else if (message.type === 'invalidated' && (message.reason === 'root' || message.reason === 'entry')) {
+      } else if (message.type === 'invalidated' && (message.reason === 'root' || message.reason === 'entry' || message.reason === 'manifest')) {
         this.invalidated?.(message.reason);
       } else if (message.type === 'launch') {
         let allowed = false;
