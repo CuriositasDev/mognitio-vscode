@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+- Test, run and build a trusted project from the Command Palette with a separately configured Mognitio CLI.
+- Review unsaved inputs, pass literal arguments, stop a running operation and confirm output replacement.
+- Navigate from verified compiler locations and messages in the result terminal to the exact source range.
+- Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
+
 ## 0.2.2
 
 - Update the bundled semver library to 7.8.6 for version range parsing.

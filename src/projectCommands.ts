@@ -1,0 +1,266 @@
+import * as vscode from 'vscode';
+import {randomUUID} from 'node:crypto';
+import {constants, promises as fs} from 'node:fs';
+import {unsupportedEnvironment} from './policy';
+import {discover, keyOf, listInputs, Project, sameInputs, ubuntu} from './projectContext';
+import {documents, ProjectState} from './projectHistory';
+import {ProjectLinks} from './projectLinks';
+import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
+import {Cancelled, prepareInputs} from './projectSave';
+import {ProjectSupervisor, ProjectCommand, SupervisorValidation} from './projectSupervisor';
+import {ProjectTerminal} from './projectTerminal';
+
+function checkEnvironment(): void {
+  if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before running project commands.');
+  if (vscode.env.uiKind !== vscode.UIKind.Desktop || process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP ||
+      unsupportedEnvironment(process.platform, process.arch, vscode.env.remoteName)) {
+    throw new Error('Project commands require a local Ubuntu amd64 desktop.');
+  }
+  folders();
+}
+function configuredPath(): string {
+  const configured = vscode.workspace.getConfiguration('mognitio').inspect<string>('cliPath')?.globalValue ?? '';
+  if (typeof configured !== 'string' || (configured && !configured.startsWith('/'))) {
+    throw new Error('Set mognitio.cliPath in User settings to an absolute executable path, or clear it to search PATH.');
+  }
+  return configured;
+}
+type Task = {
+  command: ProjectCommand, project: Project, source: vscode.CancellationTokenSource,
+  supervisor?: ProjectSupervisor, cancel: () => void
+};
+
+export class ProjectCommands {
+  private states = new Map<string,ProjectState>();
+  private active = new Map<string,Task>();
+  private links?: ProjectLinks;
+  private closed = false;
+  private workspaceGeneration = 0;
+
+  constructor(private extensionPath: string, private server: (folder: string) => LanguageServer) {}
+
+  foldersChanged(event: vscode.WorkspaceFoldersChangeEvent): void {
+    this.workspaceGeneration++;
+    for (const removed of event.removed) {
+      for (const task of this.active.values()) if (task.project.folder === removed.uri.fsPath) task.cancel();
+      for (const state of this.states.values()) if (state.project.folder === removed.uri.fsPath) this.drop(state);
+    }
+  }
+  private drop(state: ProjectState): void {
+    if (this.states.get(state.project.key) === state) this.states.delete(state.project.key);
+    state.dispose();
+  }
+  trustChanged(): void {
+    this.workspaceGeneration++;
+    this.revoke();
+  }
+  private revoke(): void {
+    this.links?.invalidateAll();
+    for (const task of this.active.values()) task.cancel();
+    for (const state of this.states.values()) this.drop(state);
+  }
+  async shutdown(): Promise<void> {
+    this.closed = true;
+    this.revoke();
+    this.links?.dispose();
+    await Promise.allSettled([...this.active.values()].map(t => t.supervisor?.dispose()));
+  }
+
+  async run(command: ProjectCommand): Promise<void> {
+    try {
+      if (this.closed) return;
+      if (!vscode.workspace.isTrusted) this.revoke();
+      checkEnvironment();
+      if (!await ubuntu()) throw new Error('Project commands require Ubuntu 24.04 or 26.04.');
+      checkEnvironment();
+      const membership = this.workspaceGeneration;
+      const project = await selectProject(command);
+      if (this.closed || this.workspaceGeneration !== membership) throw new Error('Workspace changed. Select the project again.');
+      checkEnvironment();
+      const occupied = this.active.get(project.key);
+      if (occupied) {
+        const action = await vscode.window.showWarningMessage('Mognitio · ' + titleOf(occupied.command) +
+          ' is already in progress for ' + project.root + '.', 'Stop Operation');
+        if (action && occupied === this.active.get(project.key)) occupied.cancel();
+        return;
+      }
+      const source = new vscode.CancellationTokenSource();
+      const task: Task = {command, project, source, cancel: () => {
+        if (source.token.isCancellationRequested) return;
+        source.cancel();
+        void task.supervisor?.cancel().catch(() => {});
+      }};
+      this.active.set(project.key,task);
+      try {
+        await vscode.window.withProgress({location:vscode.ProgressLocation.Notification, cancellable:true,
+          title:'Mognitio · ' + titleOf(command) + ' · ' + project.folder}, async (progress,token) => {
+          const cancel = token.onCancellationRequested(task.cancel);
+          const watch = setInterval(() => {if (!vscode.workspace.isTrusted) this.revoke();}, 250);
+          try {await this.perform(task, message => progress.report({message}));}
+          finally {clearInterval(watch); cancel.dispose();}
+        });
+      } finally {
+        await task.supervisor?.dispose();
+        source.dispose();
+        this.active.delete(project.key);
+        const state = this.states.get(project.key);
+        if (state && !state.history.retained) this.drop(state);
+      }
+    } catch (e) {
+      if (e instanceof Cancelled || this.closed) return;
+      const message = e instanceof Error ? e.message : String(e);
+      const settings = /toolchain|distribution|\bCLI\b|\bmgn\b|cliPath/i.test(message);
+      void vscode.window.showErrorMessage('Mognitio · ' + titleOf(command) + '\n' + message +
+        '\nCorrect the problem and retry the command.', ...(settings ? ['Open CLI Settings'] : []))
+        .then(action => {if (action) void vscode.commands.executeCommand('workbench.action.openSettings','mognitio.cliPath');});
+    }
+  }
+
+  private async stateFor(project: Project): Promise<ProjectState> {
+    for (const state of this.states.values()) {
+      if (state.project.folder === project.folder && state.project.key !== project.key) {
+        this.active.get(state.project.key)?.cancel();
+        this.links?.invalidate(state.project.root);
+        this.drop(state);
+      }
+    }
+    const prior = this.states.get(project.key);
+    if (prior?.project.folder === project.folder && prior.project.root === project.root) return prior;
+    if (prior) this.drop(prior);
+    const directory = await fs.open(project.root,constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      if (this.closed || keyOf(await directory.stat({bigint:true})) !== project.key) throw new Error('Project replaced.');
+      const state = new ProjectState(project,directory, current => {
+        if (!this.active.has(project.key)) this.drop(current);
+      });
+      this.states.set(project.key,state);
+      return state;
+    } catch (e) {await directory.close(); throw e;}
+  }
+
+  private async perform(task: Task, report: (message:string)=>void): Promise<void> {
+    const {command, project, source} = task;
+    const {root,folder,key} = project;
+    const token = source.token;
+    const guard = () => {
+      if (token.isCancellationRequested || this.closed || this.active.get(key) !== task) throw new Cancelled();
+      checkEnvironment();
+      if (!folders().includes(folder)) throw new Error('The selected project was removed.');
+    };
+    guard();
+    const state = await this.stateFor(project);
+    const initialRevision = state.revision;
+    const {history} = state;
+    const verifyRoot = async () => {
+      guard();
+      const now = await discover(folders());
+      if (!now.projects.some(p => p.key === key && p.root === root && p.folder === folder && p.source === project.source)) {
+        this.drop(state);
+        throw new Error('The selected project changed or its sources overlap another project.');
+      }
+      await state.refresh();
+      guard();
+    };
+    await verifyRoot();
+    report('Checking the project and CLI');
+    const pending = await ProjectSupervisor.pending(root, this.extensionPath);
+    guard();
+    if (pending) throw new Error(pending);
+    const cliPath = configuredPath();
+    const id = randomUUID();
+    const sup = task.supervisor = new ProjectSupervisor(this.extensionPath,root,id);
+    const cli = await sup.inspectCli(cliPath,folders()).catch(error => {
+      guard();
+      throw new Error('CLI check failed: ' + error.message);
+    });
+    await verifyRoot();
+    const generation = history.generation;
+    const entry = history.entry;
+    const checkSelection = () => {
+      guard();
+      if (cliPath !== configuredPath()) throw new Error('The CLI setting changed. Confirm the new CLI.');
+      if (generation !== history.generation || JSON.stringify(entry) !== JSON.stringify(history.entry)) {
+        throw new Error('The project entry changed. Select the arguments or destination again.');
+      }
+    };
+    report('Confirming options');
+    const args = command === 'run' ? await argumentsForRun(entry ? history.args : [],token) : [];
+    let output: Destination | undefined;
+    const validation = (saved: boolean): SupervisorValidation => ({workspaceFolders:folders(), output,
+      expectedEntry:saved ? entry : undefined});
+    const validate = async (saved: boolean) => {
+      await verifyRoot();
+      checkSelection();
+      for (;;) {
+        const membership = this.workspaceGeneration;
+        await sup.validate(validation(saved));
+        checkSelection();
+        if (membership === this.workspaceGeneration) break;
+      }
+    };
+    for (;;) {
+      checkSelection();
+      if (command === 'build') output = await destination(root,history,token);
+      await validate(false);
+      if (await confirmCommand(project,command,cli,this.server(folder),args,output)) break;
+    }
+    checkSelection();
+    report('Checking inputs');
+    const links = this.links ??= new ProjectLinks();
+    const terminal = new ProjectTerminal('Mognitio · ' + titleOf(command) + ' · ' + folder + ' · ' + id.slice(0,6),
+      links,sup,task.cancel);
+    let completed = false;
+    let executing = false;
+    try {
+      await Promise.race([terminal.ready, new Promise<void>(resolve => token.onCancellationRequested(() => resolve()))]);
+      checkSelection();
+      terminal.note(titleOf(command) + ' · ' + root + ' · CLI ' + cli.version + ' · ' + cli.build);
+      const snapshot = await prepareInputs(state,checkSelection,validate,initialRevision);
+      checkSelection();
+      const tracking = state.executing = {stamps:snapshot.stamps, changed:false};
+      report('Running');
+      executing = true;
+      const result = await sup.execute({...validation(true),command,args,inputs:snapshot.files},{
+        started: () => {
+          if (command === 'run') {
+            if (entry && history.generation === generation && !state.disposed) history.args = args;
+            terminal.enableInput();
+          }
+        },
+        stream:terminal.stream,
+        beforePublication: async () => {
+          report('Checking output destination');
+          await verifyRoot();
+          checkSelection();
+          return folders();
+        }
+      });
+      terminal.finish(result);
+      completed = true;
+      if (result.artifact && entry && generation === history.generation && !state.disposed) {
+        try {await history.remember(result.artifact,generation);}
+        catch {history.discard(result.artifact.path); terminal.note('Cannot verify this output for future replacement. Check the file.');}
+      } else if (output && (result.status === 'pending' || result.status === 'failed')) history.discard(output.path);
+      if (result.error || result.status === 'pending') {
+        void vscode.window.showWarningMessage('Mognitio · ' + root + ' · ' + (result.error ?? 'Cleanup is pending.'));
+      }
+      if (result.confirmedStderr && terminal.available && !this.closed && !tracking.changed && !state.disposed &&
+          vscode.workspace.isTrusted && ![...documents(project).values()].some(d => d.isDirty)) {
+        const unchanged = await listInputs(root).then(now => sameInputs(now,tracking.stamps),() => false);
+        if (unchanged && terminal.available && !tracking.changed && !state.disposed && !this.closed) {
+          links.attach(terminal.terminal,root,result.confirmedStderr,snapshot.files,terminal.write,terminal.cols,
+            () => !tracking.changed && vscode.workspace.isTrusted,folder);
+        }
+      }
+    } catch (e) {
+      if (completed) {
+        terminal.note('Unable to verify results for navigation. Run the command again.');
+        return;
+      }
+      if (executing && output) history.discard(output.path);
+      terminal.finish({status:e instanceof Cancelled ? 'cancelled' : 'failed',
+        error:e instanceof Cancelled ? undefined : String(e), outputComplete:true});
+      throw e;
+    } finally {state.executing = undefined;}
+  }
+}

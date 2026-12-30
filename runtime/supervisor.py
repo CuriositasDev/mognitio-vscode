@@ -1,0 +1,597 @@
+"""Operation-scoped Linux process supervisor. Control uses framed JSON only."""
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import re
+import selectors
+import shutil
+import signal
+import struct
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from collections import deque
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from artifacts import Toolchain, OutputTarget
+
+MAX_FRAME = 32 * 1024 * 1024
+CAPTURE = 1024 * 1024
+
+
+def runtime_directory():
+    parent = '/run/user/' + str(os.getuid())
+    st = os.stat(parent, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError('A private user runtime directory is required.')
+    result = parent + '/mognitio-vscode-operations'
+    try:
+        os.mkdir(result, 0o700)
+    except FileExistsError:
+        pass
+    st = os.stat(result, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError('The operation runtime directory is unsafe.')
+    return result
+
+
+def boot_id():
+    with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as stream:
+        return stream.read().strip()
+
+
+def root_key(root):
+    st = os.stat(root)
+    return hashlib.sha256((str(st.st_dev) + ':' + str(st.st_ino)).encode()).hexdigest()
+
+
+def pending(root):
+    prefix = root_key(root) + '-'
+    for name in os.listdir(runtime_directory()):
+        if not name.startswith(prefix) or not name.endswith('.json'):
+            continue
+        filename = os.path.join(runtime_directory(), name)
+        try:
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding='utf-8') as stream:
+                record = json.load(stream)
+            if record['boot'] != boot_id() or record['state'] == 'complete':
+                os.unlink(filename)
+                continue
+            return 'A previous operation has not confirmed descendant cleanup. Restart the operating system or verify the previous operation before retrying.'
+        except (OSError, ValueError, KeyError):
+            return 'A previous operation recovery record cannot be verified.'
+    return None
+
+
+class Supervisor:
+    def __init__(self, root, operation):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', operation):
+            raise ValueError('Invalid operation identifier.')
+        self.root = os.path.realpath(root)
+        self.root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.root_identity = os.fstat(self.root_fd)
+        self.operation = operation
+        self.sequence = 0
+        self.incoming = bytearray()
+        self.outgoing = deque()
+        self.queued = 0
+        self.closed = False
+        self.cancelled = False
+        self.finished = False
+        self.executed = False
+        self.authorized = False
+        self.publication_folders = None
+        self.shutdown_acknowledged = False
+        self.toolchain = None
+        self.target = None
+        self.active = None
+        self.records_started = False
+        self.cleanup_confirmed = True
+        self.awaiting_publication = False
+        self.selector = selectors.DefaultSelector()
+        for fd in (0, 1):
+            os.set_blocking(fd, False)
+        self.selector.register(0, selectors.EVENT_READ, 'control')
+        self.root_key = root_key(root)
+        self.record_path = os.path.join(runtime_directory(), self.root_key + '-' + operation + '.json')
+        if pending(root):
+            raise ValueError('A previous operation cleanup remains unconfirmed.')
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:
+            raise OSError('Cannot enable child subreaper.')
+        self.record('active')
+
+    def record(self, state):
+        with open('/proc/self/stat', 'rb') as stream:
+            start = int(stream.read().rsplit(b')', 1)[1].split()[19])
+        value = {'root': self.root_key, 'operation': self.operation, 'boot': boot_id(),
+                 'pid': os.getpid(), 'start': start, 'state': state}
+        # Readers see a complete record even if the supervisor exits while writing.
+        fd, temporary = tempfile.mkstemp(dir=os.path.dirname(self.record_path))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(value, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.record_path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        self.records_started = True
+
+    def send(self, value):
+        value['operationId'] = self.operation
+        body = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode()
+        frame = struct.pack('>I', len(body)) + body
+        self.outgoing.append(frame)
+        self.queued += len(frame)
+        try:
+            self.selector.register(1, selectors.EVENT_WRITE, 'output')
+        except KeyError:
+            pass
+
+    def response(self, seq, result=None, error=None):
+        self.send({'type': 'response', 'seq': seq, 'result': result, 'error': error})
+
+    def poll_control(self, timeout=0.02, child=None):
+        for key, _ in self.selector.select(timeout):
+            if key.data == 'output':
+                try:
+                    count = os.write(1, self.outgoing[0])
+                    self.queued -= count
+                    self.outgoing[0] = self.outgoing[0][count:]
+                    if not self.outgoing[0]:
+                        self.outgoing.popleft()
+                    if not self.outgoing:
+                        self.selector.unregister(1)
+                except (BrokenPipeError, OSError):
+                    self.closed = True
+                    self.cancelled = True
+                    try:
+                        self.selector.unregister(1)
+                    except KeyError:
+                        pass
+                    self.outgoing.clear()
+                    self.queued = 0
+            elif key.data == 'control':
+                try:
+                    data = os.read(0, 65536)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    self.closed = True
+                    self.cancelled = True
+                    self.selector.unregister(0)
+                    continue
+                self.incoming.extend(data)
+                while len(self.incoming) >= 4:
+                    size = struct.unpack('>I', self.incoming[:4])[0]
+                    if size < 2 or size > MAX_FRAME:
+                        raise ValueError('Invalid control frame length.')
+                    if len(self.incoming) < 4 + size:
+                        break
+                    request = json.loads(self.incoming[4:4 + size])
+                    del self.incoming[:4 + size]
+                    self.handle(request, child)
+            elif child:
+                child(key)
+
+    def handle(self, request, child=None):
+        seq = request.get('seq')
+        if request.get('operationId') != self.operation or not isinstance(seq, int) or seq <= self.sequence:
+            self.response(seq, error='Invalid operation or request sequence.')
+            return
+        self.sequence = seq
+        kind = request.get('kind')
+        data = request.get('data', {})
+        if kind == 'cancel' or kind == 'shutdown':
+            # Observe natural child termination before accepting cancellation.
+            if self.active and self.active.poll() is not None and self.phase in ('run', 'test'):
+                self.response(seq, {'accepted': False})
+            else:
+                self.cancelled = True
+                self.response(seq, {'accepted': not self.finished})
+            if kind == 'shutdown':
+                self.shutdown_acknowledged = True
+                self.closed = True
+            return
+        if kind == 'stdin' or kind == 'eof':
+            if self.active and self.active.stdin and not self.active.stdin.closed:
+                if kind == 'eof':
+                    self.stdin_eof = True
+                else:
+                    # A bounded nonblocking queue is drained by the child loop.
+                    raw = base64.b64decode(data['bytes'], validate=True)
+                    if len(self.stdin_queue) + len(raw) > 1024 * 1024:
+                        self.response(seq, error='Input is arriving faster than the program can read it.')
+                        return
+                    self.stdin_queue.extend(raw)
+            self.response(seq, {})
+            return
+        if kind == 'publish':
+            if not self.awaiting_publication:
+                self.response(seq, error='Publication is not awaiting authorization.')
+            else:
+                self.authorized = bool(data.get('allowed'))
+                self.publication_folders = data.get('workspaceFolders')
+                if not self.authorized:
+                    self.cancelled = True
+                self.awaiting_publication = False
+                self.response(seq, {})
+            return
+        if child is not None:
+            self.response(seq, error='A process is already running.')
+            return
+        try:
+            if self.cancelled or self.finished:
+                raise ValueError('This operation is no longer available.')
+            if kind == 'inspect':
+                if self.toolchain:
+                    raise ValueError('The toolchain was already inspected.')
+                self.toolchain = Toolchain(data.get('cliPath', ''), data['workspaceFolders'])
+                outcome = self.run_child([self.toolchain.executable, '--version'], self.root, 'version', 10, 4096)
+                description = self.toolchain.describe()
+                expected = ('Mognitio ' + description['version'] + '\n').encode()
+                if (outcome['exitCode'] != 0 or outcome['stdout'] != expected or outcome['stderr']
+                        or not outcome['outputComplete'] or not outcome['captureComplete']
+                        or not outcome['clean'] or outcome.get('descendants') or self.cancelled):
+                    raise ValueError('The selected CLI did not return the required version response.')
+                if description['version'] not in ('1.9.0', '2.0.0', '2.0.1'):
+                    raise ValueError('The selected CLI version is not supported.')
+                self.response(seq, description)
+            elif kind == 'validate':
+                self.validate(data)
+                self.response(seq, {'output': self.target.describe() if self.target else None})
+            elif kind == 'execute':
+                if self.executed:
+                    raise ValueError('The project command was already requested.')
+                self.executed = True
+                result = self.execute(data)
+                self.finished = True
+                self.response(seq, result)
+            else:
+                raise ValueError('Unknown control request.')
+        except Exception as exc:
+            self.response(seq, error=str(exc))
+
+    def validate(self, data):
+        st = os.stat(self.root)
+        if (st.st_dev, st.st_ino) != (self.root_identity.st_dev, self.root_identity.st_ino):
+            raise ValueError('The project root changed. Select the project again.')
+        if not self.toolchain:
+            raise ValueError('Inspect the CLI before validation.')
+        self.toolchain.folders = data['workspaceFolders']
+        self.toolchain.revalidate()
+        if data.get('expectedEntry'):
+            fd = os.open(os.path.join(self.root, 'mognitio.toml'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError('Unsafe project manifest.')
+                project = tomllib.load(stream)['project']
+            if any(project.get(k) != v for k, v in data['expectedEntry'].items()):
+                raise ValueError('The project entry changed. Confirm the operation again.')
+        if data.get('output'):
+            output = data['output']
+            if self.target is None:
+                self.target = OutputTarget(output['path'], data['workspaceFolders'],
+                    [os.path.join(self.root, name) for name in data.get('inputs', {})], output.get('previous'))
+            elif self.target.describe()['path'] != output['path']:
+                if self.executed:
+                    raise ValueError('The selected output changed during execution.')
+                replacement = OutputTarget(output['path'], data['workspaceFolders'],
+                    [os.path.join(self.root, name) for name in data.get('inputs', {})], output.get('previous'))
+                self.target.close()
+                self.target = replacement
+            self.target.revalidate(data['workspaceFolders'])
+
+    def run_child(self, argv, cwd, phase, deadline=None, capture=CAPTURE):
+        if self.cancelled:
+            return {'exitCode': None, 'stdout': b'', 'stderr': b'', 'outputComplete': True, 'captureComplete': True, 'clean': True}
+        streams = {'stdout': bytearray(), 'stderr': bytearray()}
+        complete = True
+        captured = True
+        started = time.monotonic()
+        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True, close_fds=True)
+        self.active = process
+        self.phase = phase
+        self.stdin_queue = bytearray()
+        self.stdin_eof = False
+        if phase != 'run':
+            process.stdin.close()
+        else:
+            os.set_blocking(process.stdin.fileno(), False)
+        for name in streams:
+            pipe = getattr(process, name)
+            os.set_blocking(pipe.fileno(), False)
+            self.selector.register(pipe, selectors.EVENT_READ, name)
+        if phase in ('run', 'test', 'build'):
+            self.send({'type': 'started'})
+        stopping = final_drain = None
+        open_streams = {'stdout', 'stderr'}
+        # On a transport or selector failure, never mark the operation clean
+        # unless the kernel has confirmed that every child is gone.
+        self.cleanup_confirmed = False
+
+        def reap_adopted():
+            while True:
+                try:
+                    if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                        return True
+                except ChildProcessError:
+                    return False
+
+        def stop_family(sig):
+            # This single-threaded subreaper is the only waiter. Until poll()
+            # reaps the session leader its process group ID cannot be reused.
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, sig)
+                except ProcessLookupError:
+                    pass
+            # Other sessions are adopted as their parents exit. Re-enumerate
+            # direct children after each reap; never infer ownership from a
+            # previously seen parent PID. waitpid, not this list, proves exit.
+            with open(f'/proc/self/task/{os.getpid()}/children', 'rb') as stream:
+                children = stream.read().split()
+            for child in children:
+                try:
+                    fd = os.pidfd_open(int(child))
+                    try:
+                        signal.pidfd_send_signal(fd, sig)
+                    finally:
+                        os.close(fd)
+                except ProcessLookupError:
+                    pass
+
+        def read_child(key):
+            nonlocal complete, captured
+            name = key.data
+            try:
+                raw = os.read(key.fileobj.fileno(), 16384)
+            except BlockingIOError:
+                return
+            if not raw:
+                self.selector.unregister(key.fileobj)
+                key.fileobj.close()
+                open_streams.discard(name)
+                return
+            remaining = capture - len(streams[name])
+            streams[name].extend(raw[:max(remaining, 0)])
+            if len(raw) > remaining:
+                captured = False
+                if phase == 'version':
+                    self.cancelled = True
+            if phase in ('run', 'test', 'build'):
+                self.send({'type': 'stream', 'stream': name, 'bytes': base64.b64encode(raw).decode('ascii')})
+        try:
+            while True:
+                rc = process.poll()
+                alive = rc is None or reap_adopted()
+                now = time.monotonic()
+                if not alive and final_drain is None:
+                    final_drain = now
+                expired = deadline is not None and now - started > deadline
+                if alive and (self.cancelled or expired or rc is not None) and stopping is None:
+                    stopping = now
+                    if expired:
+                        complete = False
+                    if not process.stdin.closed:
+                        process.stdin.close()
+                if alive and stopping is not None:
+                    stop_family(signal.SIGKILL if now - stopping > 0.4 else signal.SIGTERM)
+                if process.stdin and not process.stdin.closed and self.stdin_queue:
+                    try:
+                        count = os.write(process.stdin.fileno(), self.stdin_queue[:16384])
+                        del self.stdin_queue[:count]
+                    except BlockingIOError:
+                        pass
+                    except BrokenPipeError:
+                        process.stdin.close()
+                if process.stdin and not process.stdin.closed and self.stdin_eof and not self.stdin_queue:
+                    process.stdin.close()
+                if rc is not None and not alive and not open_streams:
+                    break
+                if ((stopping is not None and now - stopping > 3) or
+                        (final_drain is not None and now - final_drain > 3)):
+                    complete = False
+                    break
+                # Pause stream reads when the transport is backed up; continue
+                # servicing cancellation and transport writes.
+                if self.queued > 256 * 1024:
+                    for key in list(self.selector.get_map().values()):
+                        if key.data in ('stdout', 'stderr'):
+                            self.selector.unregister(key.fileobj)
+                    self.poll_control(0.01, lambda _: None)
+                    if self.queued < 128 * 1024:
+                        for name in open_streams:
+                            pipe = getattr(process, name)
+                            try:
+                                self.selector.register(pipe, selectors.EVENT_READ, name)
+                            except KeyError:
+                                pass
+                else:
+                    for name in open_streams:
+                        pipe = getattr(process, name)
+                        try:
+                            self.selector.register(pipe, selectors.EVENT_READ, name)
+                        except KeyError:
+                            pass
+                    self.poll_control(0.01, read_child)
+            clean = process.poll() is not None and not alive
+            self.cleanup_confirmed = clean
+            return {'exitCode': process.returncode, 'stdout': bytes(streams['stdout']),
+                    'stderr': bytes(streams['stderr']), 'outputComplete': complete,
+                    'captureComplete': captured, 'clean': clean, 'descendants': stopping is not None and not self.cancelled}
+        finally:
+            self.active = None
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe and not pipe.closed:
+                    try:
+                        self.selector.unregister(pipe)
+                    except KeyError:
+                        pass
+                    pipe.close()
+
+    def check_inputs(self, inputs):
+        expected = set(inputs)
+        actual = {'mognitio.toml'}
+        source = os.path.join(self.root, 'src')
+
+        def walk_error(error):
+            raise error
+
+        if os.path.lexists(source) and (os.path.islink(source) or not os.path.isdir(source)):
+            raise ValueError('Unsafe source directory.')
+        tree = os.walk(source, onerror=walk_error, followlinks=False) if os.path.isdir(source) else ()
+        for parent, directories, files in tree:
+            if any(os.path.islink(os.path.join(parent, name)) for name in directories + files):
+                raise ValueError('Source links are not supported.')
+            for name in files:
+                if name.endswith('.mgn'):
+                    actual.add(os.path.relpath(os.path.join(parent, name), self.root))
+        if expected != actual:
+            raise ValueError('The project input set changed.')
+        for name, raw in inputs.items():
+            if os.path.isabs(name) or '..' in name.split('/'):
+                raise ValueError('Invalid input snapshot path.')
+            filename = os.path.join(self.root, name)
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                    raise ValueError('Unsafe project input.')
+                content = stream.read()
+                after = os.fstat(stream.fileno())
+            stamp = lambda item: (item.st_dev,item.st_ino,item.st_mode,item.st_nlink,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
+            current = os.lstat(filename)
+            if stamp(before) != stamp(after) or stamp(after) != stamp(current) or content != raw:
+                raise ValueError('The project inputs changed.')
+
+    def execute(self, data):
+        self.awaiting_publication = False
+        command = data['command']
+        if command not in ('run', 'test', 'build'):
+            raise ValueError('Invalid project command.')
+        args = data.get('args', [])
+        if not isinstance(args, list) or any(not isinstance(x, str) or '\0' in x for x in args):
+            raise ValueError('Invalid program arguments.')
+        inputs = {name: base64.b64decode(raw, validate=True) for name, raw in data['inputs'].items()}
+        self.validate(data)
+        self.check_inputs(inputs)
+        generated = os.path.join(self.toolchain.private_directory, 'build-output')
+        argv = [self.toolchain.executable, command, 'mognitio.toml']
+        if command == 'run' and args:
+            argv += ['--'] + args
+        elif command == 'build':
+            if not self.target:
+                raise ValueError('Choose an output before building.')
+            argv += ['-o', generated]
+        outcome = self.run_child(argv, self.root, command)
+        rc = outcome['exitCode']
+        result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}
+        if rc is not None:
+            if rc < 0:
+                result['signal'] = signal.Signals(-rc).name
+            else:
+                result['exitCode'] = rc
+        if not outcome['clean']:
+            self.cleanup_confirmed = False
+            result.update(status='pending', error='Descendant cleanup could not be confirmed.')
+            return result
+        if outcome.get('descendants'):
+            result['error'] = 'The CLI left descendants; they were stopped.'
+            if rc == 0:
+                result['status'] = 'failed'
+        eligible = rc == 1 and not outcome['stdout'] and outcome['outputComplete'] and outcome['captureComplete'] and not self.cancelled and not outcome.get('descendants')
+        try:
+            text = outcome['stderr'].decode('utf-8')
+        except UnicodeDecodeError:
+            text = ''
+        eligible = eligible and bool(re.search(r'^mgn: .+:[0-9]+:[0-9]+:', text, re.M))
+        if eligible:
+            try:
+                self.check_inputs(inputs)
+                if command == 'run':
+                    duplicate = tempfile.mkdtemp(prefix='verify-', dir=self.toolchain.private_directory)
+                    try:
+                        for name, raw in inputs.items():
+                            filename = os.path.join(duplicate, name)
+                            os.makedirs(os.path.dirname(filename), exist_ok=True)
+                            with open(filename, 'xb') as stream:
+                                stream.write(raw)
+                        check = self.run_child([self.toolchain.executable, 'build', 'mognitio.toml', '-o', os.path.join(duplicate, 'output')], duplicate, 'verification')
+                        if check['exitCode'] == 1 and check['stderr'] == outcome['stderr'] and not check['stdout'] and check['outputComplete'] and check['captureComplete'] and check['clean'] and not check.get('descendants') and not self.cancelled:
+                            result['confirmedStderr'] = text
+                    finally:
+                        shutil.rmtree(duplicate)
+                else:
+                    result['confirmedStderr'] = text
+            except (OSError, ValueError):
+                pass
+        if not self.cleanup_confirmed:
+            result.update(status='pending', error='Verification cleanup could not be confirmed.')
+        if command == 'build' and rc == 0 and not self.cancelled and not outcome.get('descendants'):
+            try:
+                self.target.stage(generated)
+                while not self.target.try_lock():
+                    self.poll_control(0.02, lambda _: None)
+                    if self.cancelled:
+                        break
+                if not self.cancelled:
+                    self.awaiting_publication = True
+                    self.send({'type': 'publication'})
+                    while self.awaiting_publication and not self.cancelled:
+                        self.poll_control(0.02, lambda _: None)
+                    # Drain cancellation/EOF already available before final rename.
+                    self.poll_control(0, lambda _: None)
+                    if not self.cancelled and self.authorized:
+                        self.target.revalidate(self.publication_folders if self.publication_folders is not None else data['workspaceFolders'])
+                        self.check_inputs(inputs)
+                        self.poll_control(0, lambda _: None)
+                        if not self.cancelled:
+                            result['artifact'] = self.target.publish()
+                            self.send({'type': 'published', 'artifact': result['artifact']})
+                if self.cancelled:
+                    result['status'] = 'cancelled'
+            except Exception as exc:
+                result.update(status='pending' if type(exc).__name__ == 'PublicationUnknown' else 'failed', error=str(exc))
+        return result
+
+    def close(self):
+        if self.target:
+            self.target.close()
+        if self.toolchain:
+            self.toolchain.close()
+        if self.records_started:
+            self.record('complete' if self.cleanup_confirmed else 'pending')
+            if self.cleanup_confirmed and self.shutdown_acknowledged:
+                os.unlink(self.record_path)
+        os.close(self.root_fd)
+
+    def run(self):
+        try:
+            while not self.closed:
+                self.poll_control()
+        finally:
+            self.close()
+            until = time.monotonic() + 0.5
+            while self.outgoing and time.monotonic() < until:
+                self.poll_control(0.01)
+
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == '--pending':
+            print(json.dumps(pending(sys.argv[2])))
+        else:
+            Supervisor(sys.argv[1], sys.argv[2]).run()
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

@@ -58,7 +58,17 @@ export async function executable(): Promise<string> {
   }
   throw new Error(configured ? 'Server is not executable: ' + configured : 'mognitio-lsp is not installed on PATH.');
 }
+async function executableStamp(file: string): Promise<string | undefined> {
+  try {
+    const s = await fs.stat(file, {bigint:true});
+    return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join(':');
+  } catch {return undefined;}
+}
 export class Session {
+  private launched?: {path: string, version: string} | 'unknown';
+  get connectedServer() {
+    return !this.stopped && this.client?.state === State.Running ? this.launched ?? 'unknown' : undefined;
+  }
   client?: Client;
   child?: ChildProcess;
   generation = 0;
@@ -233,6 +243,7 @@ export class Session {
   }
   async start(): Promise<void> {
     const command = await executable();
+    const before = await executableStamp(command);
     this.output.info('Selected language server: ' + command);
     const {stdout, stderr} = await execute(command, ['--version'], {timeout: 10000, maxBuffer: 4096});
     const match = /^mognitio-lsp ([^\r\n]+)\n$/.exec(stdout);
@@ -331,6 +342,8 @@ export class Session {
       await this.stop();
       throw error;
     } finally {if (timer) clearTimeout(timer);}
+    this.launched = before && before === await executableStamp(command)
+      ? {path:command, version:match[1]} : 'unknown';
     this.output.info('Connected language server: ' + command + ' (mognitio-lsp ' + match[1] + ', ' + client.connectionBasis + ')');
     this.watchers.push(client.onRequest(SemanticTokensRefreshRequest.type, async () => {
       this.invalidate();

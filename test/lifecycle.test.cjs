@@ -86,7 +86,7 @@ test('deactivate stops every admitted session and four-session window limit reco
  const sessions=[],callbacks={};let stopped=0;
  class Session{constructor(){sessions.push(this);}async start(){}async stop(){if(!this.done){this.done=true;stopped++;}}invalidate(){}}
  const folders=Array.from({length:5},(_,i)=>({uri:uri('/fixture/'+i),name:String(i)}));
- const workspace={workspaceFolders:folders,textDocuments:[],isTrusted:true,
+ const workspace={workspaceFolders:folders,textDocuments:[{uri:uri('/fixture/0/src/demo.mgn'),languageId:'mognitio'}],isTrusted:true,
   onDidChangeWorkspaceFolders:cb=>(callbacks.folders=cb,disposable),
   onDidGrantWorkspaceTrust:()=>disposable,onDidOpenTextDocument:()=>disposable,
   onDidCloseTextDocument:()=>disposable,onDidChangeTextDocument:()=>disposable,

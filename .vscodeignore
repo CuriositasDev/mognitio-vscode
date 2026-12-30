@@ -7,3 +7,6 @@
 !syntaxes/**
 !dist/extension.js
 !CHANGELOG.md
+!snippets/mognitio.json
+!runtime/supervisor.py
+!runtime/artifacts.py
