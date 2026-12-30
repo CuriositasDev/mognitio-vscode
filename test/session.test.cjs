@@ -369,7 +369,7 @@ for (const mode of ['replace','delete','hardlink','unchanged']) {
   });
 }
 
-for (const mode of ['replace-linked','replace-during-read','change-during-read']) {
+for (const mode of ['replace-linked','replace-during-read','symlink-during-read','change-during-read']) {
   test('restore rejects an obsolete or unstable manifest: ' + mode, async t => {
     let armed = false;
     const f = await fixture(t,undefined,async (manifest,file) => {
@@ -391,7 +391,10 @@ for (const mode of ['replace-linked','replace-during-read','change-during-read']
           if (!changed && result.bytesRead) {
             changed = true;
             if (mode === 'replace-during-read') await replace();
-            else await fs.promises.writeFile(manifest,'valid B!!');
+            else if (mode === 'symlink-during-read') {
+              await fs.promises.rename(manifest,manifest+'.original');
+              await fs.promises.symlink(manifest+'.original',manifest);
+            } else await fs.promises.writeFile(manifest,'valid B!!');
           }
           return result;
         };
@@ -408,3 +411,211 @@ for (const mode of ['replace-linked','replace-during-read','change-during-read']
     assert.equal(f.session.cache.has(f.manifestUri.toString()),false);
   });
 }
+
+for(const mode of ['touch','rewrite','change','unchanged']){
+ test('discarding edits during a manifest read, '+mode,async t=>{
+  let armed=false;
+  const f=await fixture(t,undefined,async (file,fd)=>{
+   if(!armed)return;
+   armed=false;
+   const read=fd.read.bind(fd);
+   fd.read=async(...args)=>{
+    fd.read=read;
+    if(mode==='touch')fs.utimesSync(file,1700000000,1700000000);
+    if(mode==='rewrite')fs.writeFileSync(file,'invalid A');
+    if(mode==='change')fs.writeFileSync(file,'invalid B');
+    return read(...args);
+   };
+  });
+  const diagnostics=[{message:'A error'}];
+  await f.publish(diagnostics);
+  assert.deepEqual(f.shown.at(-1),diagnostics);
+  f.document.isDirty=true;
+  await f.session.restoreManifest(f.manifestUri);
+  assert.deepEqual(f.shown.at(-1),[]);
+  armed=true;
+  f.document.isDirty=false;
+  await f.session.restoreManifest(f.manifestUri);
+  assert(!armed);
+  assert.deepEqual(f.shown.at(-1),mode==='change'?[]:diagnostics);
+ });
+}
+
+for (const observed of [false, true]) {
+  test('timestamp churn on a hard-linked manifest restores diagnostics: observer=' + observed, async t => {
+    const observations = [];
+    let armed = false;
+    const f = await fixture(t,observed ? () => contents => {
+      observations.push(Promise.resolve(contents).then(text => ({text}),error => ({error})));
+    } : undefined,async (manifest,file) => {
+      if (!armed) return;
+      armed = false;
+      const read = file.read.bind(file);
+      file.read = async (...args) => {
+        file.read = read;
+        await fs.promises.utimes(manifest,1700000000,1700000000);
+        return read(...args);
+      };
+    });
+    await f.linkManifest();
+    const diagnostics = [{message:'saved manifest error'}];
+    await f.publish(diagnostics);
+    f.document.isDirty = true;
+    await f.session.restoreManifest(f.manifestUri);
+    armed = true;
+    f.document.isDirty = false;
+    await f.session.restoreManifest(f.manifestUri);
+    assert.deepEqual(f.shown.at(-1),diagnostics);
+    if (observed) {
+      for (const result of await Promise.all(observations)) assert(result.error instanceof Error);
+    }
+  });
+}
+
+test('manifest retries retain every observed semantic entry after a reversal and expire old diagnostics', async t => {
+  const original = '[project]\nname="demo"\nroot_namespace="Demo"\n';
+  const changed = original.replace('Demo','Else');
+  const observations = [];
+  let armed = false, attempts = 0;
+  const f = await fixture(t,() => contents => {
+    observations.push(Promise.resolve(contents));
+  },async (manifest,file) => {
+    if (!armed) return;
+    armed = false;
+    const read = file.read.bind(file);
+    file.read = async (...args) => {
+      const result = await read(...args);
+      if (result.bytesRead) {
+        ++attempts;
+        if (attempts === 1) await fs.promises.writeFile(manifest,changed);
+        if (attempts === 2) await fs.promises.writeFile(manifest,original);
+      }
+      return result;
+    };
+  });
+  await f.save(original);
+  const diagnostics = [{message:'old entry error'}];
+  await f.publish(diagnostics);
+  f.document.isDirty = true;
+  await f.session.restoreManifest(f.manifestUri);
+  observations.length = 0;
+  armed = true;
+  f.document.isDirty = false;
+  await f.session.restoreManifest(f.manifestUri);
+  assert.equal(attempts,3);
+  assert.deepEqual(await Promise.all(observations),[original,changed,original]);
+  assert.deepEqual(f.shown.at(-1),[]);
+  assert.equal(f.session.cache.has(f.manifestUri.toString()),false);
+  await f.session.restoreManifest(f.manifestUri);
+  assert.deepEqual(f.shown.at(-1),[]);
+});
+
+test('continuous timestamp churn exhausts a bounded manifest retry and reports observation failure', async t => {
+  const observations = [];
+  let armed = false, attempts = 0;
+  const f = await fixture(t,() => contents => {
+    observations.push(Promise.resolve(contents).then(text => ({text}),error => ({error})));
+  },async (manifest,file) => {
+    if (!armed) return;
+    armed = false;
+    const read = file.read.bind(file);
+    file.read = async (...args) => {
+      const result = await read(...args);
+      if (result.bytesRead) {
+        ++attempts;
+        await fs.promises.utimes(manifest,1700000000 + attempts,1700000000 + attempts);
+      }
+      return result;
+    };
+  });
+  await f.publish([{message:'old error'}]);
+  observations.length = 0;
+  armed = true;
+  await f.session.restoreManifest(f.manifestUri);
+  assert.equal(attempts,3);
+  const results = await Promise.all(observations);
+  assert.deepEqual(results.slice(0,3),[{text:'invalid A'},{text:'invalid A'},{text:'invalid A'}]);
+  assert(results.at(-1).error instanceof Error);
+  assert.deepEqual(f.shown.at(-1),[]);
+  assert.equal(f.session.cache.has(f.manifestUri.toString()),false);
+});
+
+for (const operation of ['restore','publish']) {
+  test('a superseded ' + operation + ' retry cannot invalidate newer manifest diagnostics', async t => {
+    const held = deferred(), release = deferred();
+    let armed = false;
+    const f = await fixture(t,undefined,async (manifest,file) => {
+      if (!armed) return;
+      armed = false;
+      const read = file.read.bind(file);
+      file.read = async (...args) => {
+        file.read = read;
+        const result = await read(...args);
+        await fs.promises.writeFile(manifest,'invalid B');
+        held.resolve();
+        await release.promise;
+        return result;
+      };
+    });
+    t.after(() => release.resolve());
+    await f.publish([{message:'A error'}]);
+    armed = true;
+    const older = operation === 'restore' ? f.session.restoreManifest(f.manifestUri) : f.publish([{message:'older error'}]);
+    await held.promise;
+    const diagnostics = [{message:'B error'}];
+    try {
+      await f.publish(diagnostics);
+      assert.deepEqual(f.shown.at(-1),diagnostics);
+    } finally {release.resolve(); await older;}
+    assert.deepEqual(f.shown.at(-1),diagnostics);
+    assert.deepEqual(f.session.cache.get(f.manifestUri.toString()),diagnostics);
+  });
+}
+
+test('an entry reversal during the final raw read clears displayed obsolete diagnostics before early return', async t => {
+  const original = '[project]\nname="demo"\nroot_namespace="Demo"\n';
+  const changed = original.replace('Demo','Else');
+  let armed = false, attempts = 0;
+  const f = await fixture(t,undefined,async (manifest,file) => {
+    if (!armed) return;
+    armed = false;
+    const read = file.read.bind(file);
+    file.read = async (...args) => {
+      const result = await read(...args);
+      if (result.bytesRead) {
+        ++attempts;
+        if (attempts === 1) await fs.promises.writeFile(manifest,changed);
+        if (attempts === 2) await fs.promises.writeFile(manifest,original);
+      }
+      return result;
+    };
+  });
+  await f.save(original);
+  await f.publish([{message:'old error'}]);
+  f.session.client.protocol2CodeConverter.asDiagnostics = async values => {armed = true; return values;};
+  await f.publish([{message:'obsolete error'}]);
+  assert.equal(attempts,3);
+  assert.deepEqual(f.shown.at(-1),[]);
+  assert.equal(f.session.cache.has(f.manifestUri.toString()),false);
+});
+
+test('a manifest change during the first raw read clears diagnostics for the earlier contents', async t => {
+  let armed = false;
+  const f = await fixture(t,undefined,async (manifest,file) => {
+    if (!armed) return;
+    armed = false;
+    const read = file.read.bind(file);
+    file.read = async (...args) => {
+      file.read = read;
+      const result = await read(...args);
+      await fs.promises.writeFile(manifest,'invalid B');
+      return result;
+    };
+  });
+  await f.publish([{message:'A error'}]);
+  armed = true;
+  await f.publish([{message:'obsolete error'}]);
+  assert(!armed);
+  assert.deepEqual(f.shown.at(-1),[]);
+  assert.equal(f.session.cache.has(f.manifestUri.toString()),false);
+});

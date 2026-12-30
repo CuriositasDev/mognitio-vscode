@@ -9,11 +9,12 @@ import type {ArtifactIdentity} from './projectSupervisor';
 
 function close(fd: FileHandle): void {void fd.close().catch(() => {});}
 
-export function documents(project: Project): Map<string, vscode.TextDocument> {
+export function documents(project: Project, review?: InputReview): Map<string, vscode.TextDocument> {
   const result = new Map<string, vscode.TextDocument>();
   for (const doc of vscode.workspace.textDocuments) {
     if (doc.uri.scheme !== 'file') continue;
     const name = relativeInput(project, doc.uri.fsPath);
+    review?.track(name,doc);
     if (!name) continue;
     if (result.has(name)) throw new Error('Close duplicate aliases for ' + name + ' and try again.');
     result.set(name, doc);
@@ -105,21 +106,22 @@ export class InputReview {
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
 
-  // Keep the original assignment of a draft from project selection through
-  // confirmation. Re-resolving just its current URI could lose it entirely.
-  readonly drafts = new Map<vscode.TextDocument,string>();
+  // An explicit undefined remembers a draft outside this project. An alias
+  // can move a draft in either direction, even as Auto Save makes it clean.
+  readonly drafts = new Map<vscode.TextDocument,string | undefined>();
   constructor(private readonly tracking?: ManifestTracking) {}
 
   track(name: string | undefined, doc: vscode.TextDocument): void {
-    const original = this.drafts.get(doc);
-    if (original && original !== name) this.moved ??= original;
-    if (doc.isClosed) this.drafts.delete(doc);
-    else if (!original && name && doc.isDirty) this.drafts.set(doc,name);
+    if (this.drafts.has(doc)) {
+      const original = this.drafts.get(doc);
+      if (original !== name) this.moved ??= original ?? name;
+      if (doc.isClosed) this.drafts.delete(doc);
+    } else if (doc.isDirty && !doc.isClosed) this.drafts.set(doc,name);
   }
 
   checkDrafts(current: Map<string,vscode.TextDocument>): void {
     for (const [doc,name] of this.drafts) {
-      if (!doc.isClosed && current.get(name) !== doc) this.moved ??= name;
+      if (name && !doc.isClosed && current.get(name) !== doc) this.moved ??= name;
     }
     if (this.moved) throw new Error('The save destination changed. Review ' + this.moved + ' before retrying.');
   }
@@ -157,7 +159,9 @@ export class InputReview {
     const generation = this.generation;
     const operation = verifiedSave(file,text,this.tracking,name).then(value => {
       if (generation !== this.generation) return;
-      if (!value) {this.requiresReview = true; return;}
+      // A verified save may advance a stamp, but only a fresh confirmation
+      // can admit a new input, even if it disappears before the next scan.
+      if (!value || (this.stamps && !this.stamps.has(name))) {this.requiresReview = true; return;}
       if (this.changes.get(name) === value) this.changes.delete(name);
       this.stamps?.set(name,value);
       this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
@@ -320,7 +324,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     if (this.disposed) return;
     if (typeof observation === 'string') return this.enqueue(observation);
     try {
-      const doc = documents(this.project).get(manifest);
+      const doc = documents(this.project,this.review).get(manifest);
       this.enqueue(observation,doc?.isDirty ? doc.getText() : undefined);
     } catch {
       this.forgetEntry();

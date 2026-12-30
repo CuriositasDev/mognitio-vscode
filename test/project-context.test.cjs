@@ -534,3 +534,23 @@ test('a dangling chain of relative directory links retains the deleted draft nam
   assert.equal(api.relativeInput(state.project,path.join(root,'second/nested/file.mgn')),'src/removed/nested/file.mgn');
   assert.equal(api.relativeInput(state.project,path.join(root,'second/notes.txt')),undefined);
 });
+
+test('a recreated input still needs review after it disappears again',async t=>{
+  const f=await fixture(t,[]),review=new f.api.InputReview();
+  const before=await f.api.listInputs(f.root),name='src/later.mgn',file=path.join(f.root,name);
+  review.reset(before);
+  await fs.writeFile(file,'draft');
+  await review.saved(name,file,'draft');
+  await fs.unlink(file);
+  assert(review.reset(await f.api.listInputs(f.root)));
+  assert(review.matches(before));
+});
+
+test('draft membership follows relative links across a non-directory ancestor',async t=>{
+  const {root,api,state}=await fixture(t,[]);
+  await fs.writeFile(path.join(root,'src/removed'),'no longer a directory');
+  await fs.symlink('src/removed/nested',path.join(root,'first'));
+  await fs.symlink('first',path.join(root,'second'));
+  assert.equal(api.relativeInput(state.project,path.join(root,'second/file.mgn')),'src/removed/nested/file.mgn');
+  assert.equal(api.relativeInput(state.project,path.join(root,'second/file.txt')),undefined);
+});

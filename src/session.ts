@@ -15,7 +15,10 @@ import { compatibleVersion, selectedClientCapabilities, contains } from './polic
 import { guardedTransports } from './transport';
 import { DiagnosticGate } from './diagnostics';
 import { ManifestBaseline, ManifestDiagnostics } from './manifest';
-import { stamp, type ManifestObserver } from './projectContext';
+import { keyOf, stamp, type ManifestObserver } from './projectContext';
+
+type ManifestRead = {skipped: true; unusable: boolean} |
+  {skipped?: false; hash: string; text?: string; stable: boolean};
 
 const execute = promisify(execFile);
 class Client extends LanguageClient {
@@ -161,51 +164,64 @@ export class Session {
     return !!this.folder && uri.fsPath === path.join(this.folder.uri.fsPath, 'mognitio.toml');
   }
   private async manifestDisk(): Promise<string | undefined> {
-    if (!this.folder) return undefined;
+    if (!this.folder) return;
     const folder = this.folder.uri.fsPath;
+    const manifest = path.join(folder, 'mognitio.toml');
     const observe = this.manifestFor?.(folder);
-    const read = this.readManifest(folder,!!observe);
-    // Only retain the bounded text while a command or its candidates exist.
-    // Reopening the path after hashing could miss an intervening entry.
-    if (observe) observe(read.then(result => {
-      // A regular file can provide a diagnostic fingerprint even when
-      // additional hard links make it unusable as a command input.
-      if (result?.skipped && !result.unusable) return undefined;
-      if (result?.text === undefined) throw new Error('The project manifest could not be observed.');
-      return result.text;
-    }));
-    return (await read)?.hash;
-  }
-  private async readManifest(folder: string, capture: boolean) {
+    const opened = fs.open(manifest, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let previous: string | undefined;
+    let consistent = true;
     try {
-      const manifest = path.join(folder, 'mognitio.toml');
-      const file = await fs.open(manifest, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const stat = await file.stat({bigint:true});
-        if (!stat.isFile() || stat.nlink === 0n) return undefined;
-        const unusable = stat.nlink !== 1n;
-        if (stat.size > 4 * 1024 * 1024) return {skipped:true, unusable};
-        const hash = createHash('sha256'), buffer = new Uint8Array(64 * 1024);
-        const chunks: Buffer[] | undefined = capture && !unusable ? [] : undefined;
-        let total = 0;
-        while (true) {
-          const {bytesRead} = await file.read(buffer, 0, buffer.length, null);
-          if (!bytesRead) {
-            // The descriptor may outlive its directory entry, even with surviving
-            // hard links. Hash only a stable file still named by this manifest.
-            const after = await file.stat({bigint:true});
-            const entry = await fs.lstat(manifest, {bigint:true});
-            if (!entry.isFile() || stamp(stat) !== stamp(after) || stamp(after) !== stamp(entry)) return undefined;
-            return {hash:hash.digest('hex'), text:chunks && Buffer.concat(chunks).toString('utf8'), unusable};
+      for (let attempt = 0; attempt < 3; attempt++) {
+        // Register every read before yielding. A change back on retry must
+        // not hide a different project entry from a pending command.
+        const read = opened.then(file => this.readManifest(file,manifest,!!observe));
+        if (observe) observe(read.then(result => {
+          if (result?.skipped && !result.unusable) return;
+          if (!result || result.skipped || result.text === undefined) {
+            throw new Error('The project manifest could not be observed.');
           }
-          total += bytesRead;
-          if (total > 4 * 1024 * 1024) return {skipped:true, unusable};
-          const chunk = buffer.subarray(0, bytesRead);
-          hash.update(chunk);
-          chunks?.push(Buffer.from(chunk));
-        }
-      } finally {await file.close();}
+          return result.text;
+        }));
+        const result = await read;
+        if (!result || result.skipped) return;
+        // Diagnostics require matching bytes across attempts. Leave cache
+        // updates to the caller after it checks for a newer notification.
+        if (previous !== undefined && previous !== result.hash) consistent = false;
+        if (result.stable) return consistent ? result.hash : undefined;
+        previous = result.hash;
+      }
+      observe?.(Promise.reject(new Error('The project manifest kept changing.')));
     } catch {return undefined;}
+    finally {await opened.then(file => file.close()).catch(() => {});}
+  }
+  private async readManifest(file: fs.FileHandle, manifest: string, capture: boolean): Promise<ManifestRead | undefined> {
+    const stat = await file.stat({bigint:true});
+    if (!stat.isFile() || stat.nlink === 0n) return;
+    const limit = 4 * 1024 * 1024;
+    const unusable = stat.nlink !== 1n;
+    if (stat.size > limit) return {skipped:true,unusable};
+    const hash = createHash('sha256'), buffer = new Uint8Array(64 * 1024);
+    const chunks: Buffer[] | undefined = capture && !unusable ? [] : undefined;
+    let total = 0;
+    for (;;) {
+      // Retry on the original descriptor starting at byte zero.
+      const {bytesRead} = await file.read(buffer, 0, buffer.length, total);
+      if (!bytesRead) break;
+      total += bytesRead;
+      if (total > limit) return {skipped:true,unusable};
+      const chunk = buffer.subarray(0, bytesRead);
+      hash.update(chunk);
+      chunks?.push(Buffer.from(chunk));
+    }
+    // A descriptor can outlive its directory entry. Do not retry a
+    // replacement, deletion or symlink, even if a hard link survives.
+    const after = await file.stat({bigint:true});
+    const entry = await fs.lstat(manifest, {bigint:true});
+    if (!entry.isFile() || after.nlink === 0n || entry.nlink === 0n || keyOf(after) !== keyOf(entry)) return;
+    // Hard links can support diagnostics but cannot be command inputs.
+    const text = chunks && after.nlink === 1n && entry.nlink === 1n ? Buffer.concat(chunks).toString('utf8') : undefined;
+    return {hash:hash.digest('hex'),text,stable:stamp(stat) === stamp(after) && stamp(after) === stamp(entry)};
   }
   private observeManifest(uri: vscode.Uri, disk: string | undefined): void {
     this.manifestBaseline?.observe(disk);

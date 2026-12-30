@@ -518,6 +518,8 @@ class OutputTarget:
         # Observations outlive removal from the live set. Consume host-captured
         # paths and identities without resolving an alias that may have changed.
         captured = []
+        selected = _resolved(Path(project) / "src")
+        selected_key = _id_key(selected.stat()) if selected.exists() else None
         for snapshot in added:
             if not isinstance(snapshot, dict):
                 raise ArtifactsError("Invalid captured workspace folder")
@@ -531,9 +533,12 @@ class OutputTarget:
             except (KeyError, TypeError) as error:
                 raise ArtifactsError("Invalid captured workspace folder") from error
             captured.append((folder, root, source, manifest, source_key))
-        selected = _resolved(Path(project) / "src")
-        selected_key = _id_key(selected.stat()) if selected.exists() else None
-        for folder, root, source, _manifest, source_key in captured:
+            # Own sources also protect the destination. Only omit the self
+            # comparison, never another workspace alias of the same root.
+            if snapshot.get("selected") is True:
+                if root != Path(project):
+                    raise ArtifactsError("The selected project changed")
+                continue
             if (source_key is not None and source_key == selected_key or any(
                     _inside(selected, area) or _inside(area, selected)
                     for area in (folder / "src", root / "src", source))):

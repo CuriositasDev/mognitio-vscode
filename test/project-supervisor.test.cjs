@@ -2005,3 +2005,248 @@ test('a final file check remembers a changed stamp even when the next scan is st
  assert(draft.isDirty);
  assert(!fs.existsSync(path.join(h.f.root,'started')));
 });
+
+for(const mode of ['selected','other','unchanged']){
+ test('output parent observed as src during placement, '+mode,async t=>{
+  const h=await commandFixture(t,'rename'),other=siblingProject(h,'independent');
+  h.addFolder(other);
+  await priorBuild(h);
+  const before=fs.statSync(h.output).ino,parent=path.dirname(h.output);
+  const {dev,ino}=fs.statSync(parent,{bigint:true});
+  const src=path.join(mode==='other'?other:h.f.root,'src');
+  let observed=false;
+  await h.pause('build',async()=>{
+   if(mode!=='unchanged'){
+    fs.renameSync(src,src+'.original');
+    fs.renameSync(parent,src);
+   }
+   h.hooks.pick=items=>{
+    observed=items.some(item=>item.project.sourceKey===dev+':'+ino);
+    return undefined;
+   };
+   try{await h.commands.run('test');}
+   finally{
+    h.hooks.pick=undefined;
+    if(mode!=='unchanged'){
+     fs.renameSync(src,parent);
+     fs.renameSync(src+'.original',src);
+    }
+   }
+  });
+  assert.equal(observed,mode!=='unchanged');
+  assert.equal(fs.statSync(h.output).ino===before,observed);
+ });
+}
+
+// The same physical addition must require review on both sides of beginScan.
+for(const mode of ['before','during','existing','missing','before-run','before-build','during-build','accepted']){
+ test('entry recreated by Auto Save, '+mode,async t=>{
+  const h=await commandFixture(t,'validate');
+  const op=mode.endsWith('-build')?'build':mode.endsWith('-run')?'run':'test';
+  if(op==='build'){await priorBuild(h);h.confirmations.length=0;}
+  const previous=op==='build'&&fs.statSync(h.output).ino;
+  const file=path.join(h.f.root,sourceName),doc=h.edit(sourceName,'restored entry');
+  if(mode!=='existing')fs.unlinkSync(file);
+  let saved=false;
+  const save=async()=>{
+   if(saved||mode==='missing')return;
+   saved=true;
+   await doc.save();
+   h.notify(sourceName);
+   await [...h.commands.states.values()][0].review.settled();
+  };
+  h.hooks.prompt=async(title,action)=>{
+   if(title.startsWith('Confirm ')){
+    if(mode.startsWith('during'))h.hooks.enumerate=save;
+    else await save();
+   }
+   if(mode==='accepted'||!title.startsWith('Project inputs changed'))return action;
+  };
+  await h.commands.run(op);
+  assert.equal(saved,mode!=='missing');
+  const started=op==='build'?fs.statSync(h.output).ino!==previous:fs.existsSync(path.join(h.f.root,'started'));
+  assert.equal(started,mode==='existing'||mode==='accepted');
+  if(saved)assert.equal(h.confirmations.filter(x=>x.startsWith('Project inputs changed')).length,mode==='existing'?0:1);
+  if(mode==='accepted')assert.equal(fs.readFileSync(path.join(h.f.root,'started'),'utf8'),'restored entry');
+ });
+}
+
+// An external editor can move into the project as well as out of it.
+// The extension must not try to reverse an editor's independent Auto Save.
+for(const mode of ['incoming','unchanged','already inside','incoming build','incoming dirty','incoming then back']){
+ test('ownership at command confirmation, '+mode,async t=>{
+  const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+  const other=siblingProject(h,'independent'),build=mode==='incoming build';
+  h.addFolder(other);
+  fs.writeFileSync(path.join(other,sourceName),'original B');
+  const inside=mode==='already inside',moved=mode.startsWith('incoming');
+  fs.symlinkSync(inside?h.f.root:other,alias);
+  if(build){await priorBuild(h);h.confirmations.length=0;}
+  const previous=build&&fs.statSync(h.output).ino;
+  const doc=h.edit(sourceName,inside?'A draft':'B draft',path.join(alias,sourceName));
+  assert.equal(fs.realpathSync(doc.uri.fsPath),path.join(inside?h.f.root:other,sourceName));
+  h.hooks.prompt=async(title,action)=>{
+   if(title.startsWith('Confirm ')){
+    if(moved)retarget(alias,h.f.root);
+    if((moved&&mode!=='incoming dirty')||inside){await doc.save();h.notify(sourceName);}
+    if(mode==='incoming then back')retarget(alias,other);
+   }
+   if(!title.startsWith('Project inputs changed'))return action;
+  };
+  await h.commands.run(build?'build':'test');
+  const started=path.join(h.f.root,'started');
+  if(moved){
+   assert.match(h.errors.join(''),/destination changed/);
+   assert.equal(doc.isDirty,mode==='incoming dirty');
+   assert.equal(fs.readFileSync(path.join(h.f.root,sourceName),'utf8'),doc.isDirty?'source snapshot\n':'B draft');
+   assert.equal(fs.readFileSync(path.join(other,sourceName),'utf8'),'original B');
+  }
+  if(build)assert.equal(fs.statSync(h.output).ino,previous);
+  else assert.equal(fs.existsSync(started),!moved);
+  if(!moved)assert.equal(fs.readFileSync(started,'utf8'),inside?'A draft':'source snapshot\n');
+ });
+}
+
+for(const via of ['direct','subdirectory','root','deleted','unrelated']){
+ test('parent no longer a directory, '+via,async t=>{
+  const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+  const project=via==='unrelated'?siblingProject(h,'independent'):h.f.root;
+  const file='src/sub/extra.mgn',target=path.join(project,file),dir=path.dirname(target);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(target,'original');
+  fs.symlinkSync(via==='root'?project:dir,alias);
+  const editor=via==='direct'?target:path.join(alias,via==='root'?file:'extra.mgn');
+  const doc=h.edit(file,'draft',editor);
+  assert.equal(fs.realpathSync(editor),target);
+  fs.unlinkSync(target);
+  fs.rmdirSync(dir);
+  if(via!=='deleted')fs.writeFileSync(dir,'now a file');
+  await h.commands.run('test');
+  assert(doc.isDirty);
+  assert.equal(fs.existsSync(path.join(h.f.root,'started')),via==='unrelated');
+ });
+}
+
+for(const mode of ['second then first','first then second','single','external']){
+ test('consecutive Auto Save completions, '+mode,async t=>{
+  const h=await commandFixture(t,'validate');
+  fs.writeFileSync(path.join(h.f.root,'src','extra.mgn'),'old extra');
+  const x=h.edit(sourceName,'new entry'),y=h.edit('src/extra.mgn','new extra');
+  const [a,b]=mode==='first then second'?[y,x]:[x,y];
+  let seen=false;
+  h.hooks.prompt=(title,action)=>{
+   if(title==='Save the selected project inputs?'){
+    // Delay the editor notification until the extension is verifying the write.
+    fs.writeFileSync(b.uri.fsPath,b.getText());
+    b.isDirty=false;
+    h.hooks.afterRead=async read=>{
+     if(read!==b.uri.fsPath||seen)return;
+     seen=true;
+     if(mode!=='single')await a.save();
+     h.hooks.saved(b);
+     if(mode==='external')fs.writeFileSync(b.uri.fsPath,'external');
+    };
+   }
+   if(!title.startsWith('Project inputs changed'))return action;
+  };
+  await h.commands.run('test');
+  assert(seen);
+  assert.equal(h.confirmations.some(x=>x.startsWith('Project inputs changed')),mode==='external');
+  assert.equal(fs.existsSync(path.join(h.f.root,'started')),mode!=='external');
+ });
+}
+
+// Check project continuity independently of the diagnostic cache.
+async function whileReading(h, file, change) {
+ const source=buildSync({entryPoints:['src/session.ts'],bundle:true,platform:'node',format:'cjs',
+  external:['vscode','vscode-languageclient/node'],write:false}).outputFiles[0].text;
+ const mod=new Module(__filename);
+ let armed=true;
+ const localFs={...fs,promises:{...fs.promises,open:async(...args)=>{
+  const f=await fs.promises.open(...args);
+  if (args[0]===file && armed) {
+   const read=f.read.bind(f);
+   f.read=async(...a)=>{
+    if(!armed)return read(...a);
+    armed=false;
+    const restore=change();
+    const result=await read(...a);
+    restore?.();
+    return result;
+   };
+  }
+  return f;
+ }}};
+ mod.require=id=>id==='node:fs'?localFs:id==='vscode'?{workspace:h.workspace}:id==='vscode-languageclient/node'?{LanguageClient:class{}}:require(id);
+ mod._compile(source,__filename);
+ const session=new mod.exports.Session('fixture',h.workspace.workspaceFolders[0],[],{},undefined,
+  folder=>h.commands.manifestFor(folder));
+ await session.publishManifest({scheme:'file',fsPath:file},()=>true,async()=>[]);
+ assert(!armed);
+}
+for(const mode of ['timestamp','comment','same bytes','unchanged','namespace','reverted','draft comment','draft reverted'])test('history during diagnostic read, '+mode,async t=>{
+ const h=await commandFixture(t,'validate'),state=await priorBuild(h);
+ const file=path.join(h.f.root,manifestName),text=fs.readFileSync(file,'utf8');
+ if(mode.startsWith('draft'))h.edit(manifestName,text+'# draft\n');
+ await whileReading(h,file,()=>{
+  if(mode.endsWith('comment'))fs.writeFileSync(file,text+'# more\n');
+  if(mode==='same bytes')fs.writeFileSync(file,text);
+  if(mode==='timestamp')fs.utimesSync(file,1700000000,1700000000);
+  if(mode==='namespace'||mode.endsWith('reverted'))fs.writeFileSync(file,text.replace('Demo','Next'));
+  if(mode.endsWith('reverted'))return ()=>fs.writeFileSync(file,text);
+ });
+ await state.settled();
+ const changed=mode==='namespace'||mode.endsWith('reverted');
+ assert.deepEqual(state.history.args,changed?[]:['previous']);
+ assert.equal(!!state.history.previous(h.output),!changed);
+});
+
+test('consecutive Auto Save completions in reverse order across three inputs',async t=>{
+ const h=await commandFixture(t,'validate');
+ const names=[sourceName,'src/other.mgn','src/last.mgn'];
+ const docs=names.map((name,i)=>{
+  if(i)fs.writeFileSync(path.join(h.f.root,name),'old');
+  return h.edit(name,'draft '+i);
+ });
+ const writes=[];
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Save the selected project inputs?'){
+   const save=i=>{
+    writes.push(i);
+    fs.writeFileSync(docs[i].uri.fsPath,docs[i].getText());
+    docs[i].isDirty=false;
+   };
+   save(2);
+   h.hooks.afterRead=file=>{
+    const i=writes.at(-1);
+    if(file!==docs[i].uri.fsPath)return;
+    if(i)save(i-1);
+    else h.hooks.afterRead=undefined;
+    h.hooks.saved(docs[i]);
+   };
+  }
+  if(!title.startsWith('Project inputs changed'))return action;
+ };
+ await h.commands.run('test');
+ assert.deepEqual(writes,[2,1,0]);
+ assert(!h.confirmations.some(x=>x.startsWith('Project inputs changed')));
+ assert.equal(fs.readFileSync(path.join(h.f.root,'started'),'utf8'),'draft 0');
+});
+
+for(const phase of ['saveCheck','rename'])test('output parent observed as src before '+phase+' via workspace alias',async t=>{
+ const h=await commandFixture(t,phase);
+ h.alias();
+ const parent=path.dirname(h.output),src=path.join(h.f.root,'src');
+ const doc=phase==='saveCheck'?h.edit(sourceName,'draft'):undefined;
+ await h.pause('build',()=>{
+  fs.renameSync(src,src+'.original');
+  fs.renameSync(parent,src);
+  try{h.commands.inspectWorkspace();}
+  finally{
+   fs.renameSync(src,parent);
+   fs.renameSync(src+'.original',src);
+  }
+ },/protected|cancelled/i);
+ assert(!fs.existsSync(h.output));
+ if(doc)assert(doc.isDirty);
+});

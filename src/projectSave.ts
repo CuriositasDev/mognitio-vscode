@@ -10,22 +10,19 @@ export function chosen<T>(value: T | undefined): T {
 }
 
 export function dirtyInputs(state: ProjectState) {
-  const current = documents(state.project);
-  const items = [...current].filter(([,doc]) => doc.isDirty)
+  const current = documents(state.project,state.review);
+  state.review?.checkDrafts(current);
+  return [...current].filter(([,doc]) => doc.isDirty)
     .map(([name,doc]) => ({name,doc,version:doc.version}));
-  if (state.review) {
-    for (const {name,doc} of items) state.review.track(name,doc);
-    state.review.checkDrafts(current);
-  }
-  return items;
 }
 
 // Reporting must work even when duplicate editor aliases caused the failure.
 function remaining(state: ProjectState): string[] {
   const names = new Set<string>();
+  const drafts = state.review?.drafts;
   for (const doc of vscode.workspace.textDocuments) {
     if (doc.isClosed || !doc.isDirty || doc.uri.scheme !== 'file') continue;
-    const name = state.review?.drafts.get(doc) ?? relativeInput(state.project,doc.uri.fsPath);
+    const name = drafts?.has(doc) ? drafts.get(doc) : relativeInput(state.project,doc.uri.fsPath);
     if (name) names.add(name);
   }
   return [...names];
@@ -116,8 +113,11 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       // Any approved editor may have finished saving while we awaited
       // validation or another save. Account for each exact write once.
       const accountClean = async (current: Map<string,string>) => {
-        for (const approved of items) {
-          if (approved.doc.isDirty || accounted.has(approved.name)) continue;
+        // An earlier item can finish while a later write is being verified.
+        // Each successful iteration consumes one item from this approval.
+        for (;;) {
+          const approved = items.find(i => !i.doc.isDirty && !accounted.has(i.name));
+          if (!approved) break;
           if (approved.doc.isClosed || approved.doc.version !== approved.version) return false;
           const expected = current.get(approved.name);
           if (!expected) return false;
@@ -152,7 +152,10 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
           guard();
           // Compare the completed enumeration even if workspace validation expired.
           if (!await accountClean(current)) {changed = true; continue confirm;}
-          if (!item.doc.isDirty) continue nextItem;
+          if (!item.doc.isDirty) {
+            if (accounted.has(item.name)) continue nextItem;
+            continue;
+          }
           if (!valid?.()) continue;
           const grant = await validate(false);
           guard();
