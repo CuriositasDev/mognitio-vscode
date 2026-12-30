@@ -1,8 +1,7 @@
 import * as vscode from 'vscode';
-import * as path from 'node:path';
-import {lstatSync, realpathSync, statSync} from 'node:fs';
+import {realpathSync, statSync} from 'node:fs';
 import {documents, ProjectState, verifiedSave} from './projectHistory';
-import {inspectInputs, keyOf, listInputs, sameInputs, snapshot, stamp, type Inputs} from './projectContext';
+import {inspectInputs, keyOf, listInputs, matchesInput, sameInputs, snapshot, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {}
 export function chosen<T>(value: T | undefined): T {
@@ -10,9 +9,19 @@ export function chosen<T>(value: T | undefined): T {
   return value;
 }
 
-function dirty(state: ProjectState) {
-  return [...documents(state.project)].filter(([,doc]) => doc.isDirty)
-    .map(([name,doc]) => ({name, doc, version: doc.version}));
+function dirty(state: ProjectState, reporting = false) {
+  const current = documents(state.project);
+  const items = [...current].filter(([,doc]) => doc.isDirty)
+    .map(([name,doc]) => ({name,doc,version:doc.version}));
+  if (state.review) {
+    for (const {name,doc} of items) state.review.track(name,doc);
+    for (const [doc,name] of state.review.drafts) {
+      if (!doc.isDirty || doc.isClosed || current.get(name) === doc) continue;
+      if (!reporting) throw new Error('The save destination changed. Review ' + name + ' before retrying.');
+      items.push({name,doc,version:doc.version});
+    }
+  }
+  return items;
 }
 
 type Item = ReturnType<typeof dirty>[number];
@@ -34,9 +43,7 @@ export function checkLocation(state: ProjectState): void {
 function checkSaveTarget(state: ProjectState, item: Item, expected: string): void {
   checkLocation(state);
   const file = item.doc.uri.fsPath;
-  const st = lstatSync(file, {bigint:true});
-  if (item.doc.uri.scheme !== 'file' || !st.isFile() || stamp(st) !== expected ||
-      realpathSync.native(file) !== path.join(state.project.root,item.name)) {
+  if (item.doc.uri.scheme !== 'file' || !matchesInput(state.project.root,item.name,file,expected,state.manifestUnavailable)) {
     throw new Error('The save destination changed. Review ' + item.name + ' before retrying.');
   }
 }
@@ -50,8 +57,9 @@ async function accountSave(state: ProjectState, item: Item, expected: string): P
 }
 
 function unchanged(state: ProjectState, revision: number, items: Item[]): boolean {
+  const current = dirty(state);
   if (state.revision !== revision || state.review?.changed) return false;
-  return dirty(state).every(now => items.some(old =>
+  return current.every(now => items.some(old =>
     old.name === now.name && old.doc === now.doc && old.version === now.version));
 }
 
@@ -71,7 +79,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       guard();
       const revision = state.revision;
       const items = dirty(state);
-      let stamps = await listInputs(root,state.manifestUnavailable);
+      const stamps = await listInputs(root,state.manifestUnavailable);
       await state.review?.settled();
       guard();
       // Auto Save may have completed midway through enumeration. Collect
@@ -96,6 +104,23 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const accounted = new Set<string>();
       const stillApproved = () => unchanged(state,revision,items) &&
         items.every(i => !i.doc.isClosed && i.doc.version === i.version);
+      // Any approved editor may have finished saving while we awaited
+      // validation or another save. Account for each exact write once.
+      const accountClean = async (current: Map<string,string>) => {
+        for (const approved of items) {
+          if (approved.doc.isDirty || accounted.has(approved.name)) continue;
+          if (approved.doc.isClosed || approved.doc.version !== approved.version) return false;
+          const expected = current.get(approved.name);
+          if (!expected || await accountSave(state,approved,expected) !== expected) return false;
+          await state.review?.settled();
+          guard();
+          if (approved.doc.isDirty) return false;
+          stamps.set(approved.name,expected);
+          accounted.add(approved.name);
+          saved.add(approved.name);
+        }
+        return stillApproved() && (!state.review || state.review.matches(current)) && sameInputs(stamps,current);
+      };
       nextItem: for (const item of items) {
         // Keep the last checks synchronous with the save. Retry metadata
         // churn only a few times, even when unrelated writes never settle.
@@ -108,25 +133,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
           await state.review?.settled();
           guard();
           if (valid && !valid()) continue;
-          if (!stillApproved()) {changed = true; continue confirm;}
-          // The current or a later item may have been saved during either
-          // validation. Only a verified editor snapshot accounts for a write.
-          for (const approved of items) {
-            if (approved.doc.isDirty || accounted.has(approved.name)) continue;
-            const expected = current.get(approved.name);
-            const verified = expected && await accountSave(state,approved,expected);
-            await state.review?.settled();
-            guard();
-            if (!verified || verified !== expected || !stillApproved() || approved.doc.isDirty) {
-              changed = true; continue confirm;
-            }
-            stamps.set(approved.name,verified);
-            accounted.add(approved.name);
-            saved.add(approved.name);
-          }
-          if (!stillApproved() || (state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {
-            changed = true; continue confirm;
-          }
+          if (!await accountClean(current)) {changed = true; continue confirm;}
           if (!item.doc.isDirty) continue nextItem;
           if (!valid?.()) continue;
           const grant = await validate(false);
@@ -139,22 +146,12 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         }
         if (!await item.doc.save()) throw new Error('Save failed or was cancelled: ' + item.name);
         saved.add(item.name);
-        accounted.add(item.name);
         guard();
         const after = await listInputs(root,state.manifestUnavailable);
         await state.review?.settled();
         guard();
         if (!after.has(item.name)) throw new Error('The saved input disappeared: ' + item.name);
-        const verified = await accountSave(state,item,after.get(item.name)!);
-        await state.review?.settled();
-        guard();
-        if (!verified || verified !== after.get(item.name)) {changed = true; continue confirm;}
-        stamps.set(item.name,verified);
-        if ((state.review && !state.review.matches(after)) || !sameInputs(stamps,after) || !unchanged(state,revision,items) || item.doc.isDirty ||
-            item.doc.isClosed || item.doc.version !== item.version) {
-          changed = true; continue confirm;
-        }
-        stamps = after;
+        if (!await accountClean(after) || item.doc.isDirty) {changed = true; continue confirm;}
       }
       const current = await validate(true);
       await state.review?.settled();
@@ -173,6 +170,6 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
     }
   } catch (e) {
     if (e instanceof Cancelled && !saved.size) throw e;
-    throw new Error((e instanceof Cancelled ? 'Operation cancelled.' : String(e)) + '\n' + report(saved,dirty(state)));
+    throw new Error((e instanceof Cancelled ? 'Operation cancelled.' : String(e)) + '\n' + report(saved,dirty(state,true)));
   }
 }

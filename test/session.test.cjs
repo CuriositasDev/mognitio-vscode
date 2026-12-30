@@ -103,6 +103,7 @@ async function fixture(t,manifestFor) {
     session, document, shown, manifestUri,
     save:content => fs.promises.writeFile(manifest, content),
     remove:() => fs.promises.unlink(manifest),
+    linkManifest:() => fs.promises.link(manifest,path.join(directory,'outside-inputs.toml')),
     publish:diagnostics => {
       notifications.get('diagnostics')({uri:manifestUri.toString(), diagnostics});
       return pending ?? settle();
@@ -313,3 +314,29 @@ test('the project observer receives the exact manifest read for diagnostics, eve
   } finally {await barrier.release();await pending;}
   assert.equal(await observations[0].contents,text);
 });
+
+for (const observed of [false, true]) {
+  test('a hard-linked manifest retains saved diagnostics and restores them after discard: observer=' + observed, async t => {
+    const observations = [];
+    const f = await fixture(t,observed ? () => contents => {
+      observations.push(Promise.resolve(contents).then(text => ({text}),error => ({error})));
+    } : undefined);
+    await f.linkManifest();
+    const diagnostics = [{message:'saved manifest error'}];
+    await f.publish(diagnostics);
+    assert.deepEqual(f.shown.at(-1),diagnostics);
+    f.document.isDirty = true;
+    await f.session.restoreManifest(f.manifestUri);
+    assert.deepEqual(f.shown.at(-1),[]);
+    f.document.isDirty = false;
+    await f.session.restoreManifest(f.manifestUri);
+    assert.deepEqual(f.shown.at(-1),diagnostics);
+    if (observed) {
+      assert.equal(observations.length,4);
+      for (const result of await Promise.all(observations)) {
+        assert(result.error instanceof Error);
+        assert.equal(result.text,undefined);
+      }
+    }
+  });
+}

@@ -29,6 +29,7 @@ export interface ExecutionOptions extends SupervisorValidation {
 export interface ExecutionResult {
   status: 'finished' | 'cancelled' | 'failed' | 'pending' | 'retry';
   workspaceFolder?: string;
+  inputsChanged?: boolean;
   cleanupPending?: boolean;
   exitCode?: number;
   signal?: string;

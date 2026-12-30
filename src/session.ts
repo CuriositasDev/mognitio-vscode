@@ -168,9 +168,9 @@ export class Session {
     // Only retain the bounded text while a command or its candidates exist.
     // Reopening the path after hashing could miss an intervening entry.
     if (observe) observe(read.then(result => {
-      // The diagnostic cache deliberately skips oversized files. It saw
-      // neither a changed entry nor a read failure. Commands check them separately.
-      if (result?.skipped) return undefined;
+      // A regular file can provide a diagnostic fingerprint even when
+      // additional hard links make it unusable as a command input.
+      if (result?.skipped && !result.unusable) return undefined;
       if (result?.text === undefined) throw new Error('The project manifest could not be observed.');
       return result.text;
     }));
@@ -181,16 +181,17 @@ export class Session {
       const file = await fs.open(path.join(folder, 'mognitio.toml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await file.stat();
-        if (!stat.isFile() || stat.nlink !== 1) return undefined;
-        if (stat.size > 4 * 1024 * 1024) return {skipped:true};
+        if (!stat.isFile()) return undefined;
+        const unusable = stat.nlink !== 1;
+        if (stat.size > 4 * 1024 * 1024) return {skipped:true, unusable};
         const hash = createHash('sha256'), buffer = new Uint8Array(64 * 1024);
-        const chunks: Buffer[] | undefined = capture ? [] : undefined;
+        const chunks: Buffer[] | undefined = capture && !unusable ? [] : undefined;
         let total = 0;
         while (true) {
           const {bytesRead} = await file.read(buffer, 0, buffer.length, null);
-          if (!bytesRead) return {hash:hash.digest('hex'), text:chunks && Buffer.concat(chunks).toString('utf8')};
+          if (!bytesRead) return {hash:hash.digest('hex'), text:chunks && Buffer.concat(chunks).toString('utf8'), unusable};
           total += bytesRead;
-          if (total > 4 * 1024 * 1024) return {skipped:true};
+          if (total > 4 * 1024 * 1024) return {skipped:true, unusable};
           const chunk = buffer.subarray(0, bytesRead);
           hash.update(chunk);
           chunks?.push(Buffer.from(chunk));

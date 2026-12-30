@@ -272,7 +272,7 @@ class Supervisor:
             return
         try:
             if self.cancelled or self.finished:
-                raise ValueError('This operation is no longer available.')
+                raise ValueError(self.cancel_reason or 'This operation is no longer available.')
             if kind == 'inspect':
                 if self.toolchain:
                     raise ValueError('The toolchain was already inspected.')
@@ -316,6 +316,11 @@ class Supervisor:
             self.send({'type': 'invalidated', 'reason': 'root'})
             raise
 
+    @staticmethod
+    def require_input(info):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError('Unsafe project input.')
+
     @contextmanager
     def open_input(self, name):
         # Both entry validation and the subsequent byte comparison can be
@@ -325,8 +330,7 @@ class Supervisor:
             fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, 'rb') as stream:
                 before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                    raise OSError('Unsafe project input.')
+                self.require_input(before)
                 yield stream, before
         except OSError as error:
             if name != 'mognitio.toml':
@@ -549,7 +553,9 @@ class Supervisor:
                 if name == 'mognitio.toml' and self.expected_entry and content != raw:
                     self.compare_entry(content, self.expected_entry)
                 after = os.fstat(stream.fileno())
+                self.require_input(after)
                 current = os.lstat(filename)
+                self.require_input(current)
             stamp = lambda item: (item.st_dev,item.st_ino,item.st_mode,item.st_nlink,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
             if stamp(before) != stamp(after) or stamp(after) != stamp(current) or content != raw:
                 raise ValueError('The project inputs changed.')
@@ -634,7 +640,11 @@ class Supervisor:
                 raise ValueError('Choose an output before building.')
             argv += ['-o', generated]
         if not self.checkpoint('launch'):
-            return {'status': 'cancelled' if self.cancelled else 'retry', 'outputComplete': True}
+            if self.cancelled:
+                return {'status': 'cancelled', 'error': self.cancel_reason, 'outputComplete': True}
+            # Rechecking the workspace must not erase an input change that
+            # only this process observed, even if the files are restored.
+            return {'status': 'retry', 'inputsChanged': input_error is not None, 'outputComplete': True}
         if input_error is not None:
             raise input_error
         outcome = self.run_child(argv, self.root, command)

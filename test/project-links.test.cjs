@@ -30,7 +30,7 @@ async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type
  const editor={selection:null,revealRange(range){this.revealed=range;}};
  const vscode={workspace,Uri:{file:uri},Range,Selection:Range,RelativePattern:class{},
   window:{registerTerminalLinkProvider(p){provider=p;return {dispose(){}};},onDidCloseTerminal:closed.on,
-   async showTextDocument(){shown++;if(holdShow)await holdShow;return editor;},showWarningMessage(message){warning.push(message);return Promise.resolve();}}};
+   async showTextDocument(doc){shown++;editor.document=doc;if(holdShow)await holdShow;return editor;},showWarningMessage(message){warning.push(message);return Promise.resolve();}}};
  const instrumentedFs={...fs,async stat(file,...args){
   const value=await fs.stat(file,...args);if(onStat)await onStat(file);return value;
  },async open(file,...args){
@@ -39,7 +39,8 @@ async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type
   }
   return fs.open(file,...args);
  }};
- const mod=new Module('project-links');mod.require=id=>id==='vscode'?vscode:id==='node:fs/promises'?instrumentedFs:require(id);
+ const mod=new Module('project-links');mod.require=id=>id==='vscode'?vscode:id==='node:fs/promises'?instrumentedFs:
+  id==='node:fs'?{...fsSync,promises:instrumentedFs}:require(id);
  mod._compile(source,'project-links.cjs');
  const losses=[];const links=new mod.exports.ProjectLinks((root,folder,key)=>{
   losses.push({root,folder,key});onMembershipLost?.(root,folder,key);
@@ -446,3 +447,33 @@ test('membership loss prevents a pending sibling open from reviving after root r
  await restore();resume();await pending;
  assert.equal(h.shown,0);assert.equal(h.editor.selection,null);assert.equal(h.losses.length,1);
 });
+
+for(const when of ['before display','during display','before selection','unchanged']){
+ test('selected editor alias must still identify the launch input, '+when,async t=>{
+  const h=await harness(t);await h.ready();
+  const alias=path.join(h.root,'editor'),other=path.join(h.root,'other');
+  await fs.mkdir(path.join(other,'src'),{recursive:true});
+  await fs.writeFile(path.join(other,'src/a.mgn'),'😀ab');
+  await fs.symlink(h.root,alias);
+  let moved=false;
+  const move=()=>{
+   if(!moved){fsSync.unlinkSync(alias);fsSync.symlinkSync(other,alias);moved=true;}
+  };
+  const doc={uri:{scheme:'file',fsPath:path.join(alias,'src/a.mgn')},version:1,
+   getText(range){
+    if(range&&(when==='before display'||when==='before selection'&&h.shown))move();
+    return range?'a':'😀ab';
+   }};
+  h.workspace.textDocuments.push(doc);
+  let resume;
+  if(when==='during display')h.holdShow=new Promise(resolve=>{resume=resolve;});
+  const click=h.provider.handleTerminalLink(await h.link());
+  if(resume){await until(()=>h.shown===1);move();resume();}
+  await click;
+  assert.equal(moved,when!=='unchanged');
+  assert.equal(h.shown,when==='before display'?0:1);
+  assert.equal(!!h.editor.selection,!moved);
+  assert.equal(!!h.editor.revealed,!moved);
+  if(moved)assert.match(h.warnings.at(-1),/Run the command again/);
+ });
+}

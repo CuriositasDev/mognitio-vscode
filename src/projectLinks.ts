@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
-import {constants} from 'node:fs';
-import {inputBytes, keyOf, listInputs, manifest, type ManifestObserver, relativeInput, stamp} from './projectContext';
+import {readInputFile, keyOf, listInputs, manifest, matchesInput, type ManifestObserver, relativeInput} from './projectContext';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {CompilerLocation, SourceSpan, digest, fragments, parseCompilerDiagnostics} from './projectLinkData';
@@ -102,31 +101,18 @@ export class ProjectLinks implements vscode.Disposable {
   }
 
   private async readInput(state: Result, root: string, name: string): Promise<Input> {
-    try {return await this.readRecord(state,root,name);}
-    catch (error) {
-      // A later scan can see a restored manifest. Keep the original failure.
-      if (name === manifest && (error as NodeJS.ErrnoException)?.code) this.manifestUnavailable(state);
-      throw error;
-    }
-  }
-
-  private async readRecord(state: Result, root: string, name: string): Promise<Input> {
-    let current = root;
     const parts = name.split('/');
-    for (let i = 0; i < parts.length; i++) {
-      current = path.join(current, parts[i]);
-      const stat = await fs.lstat(current, {bigint: true});
-      if (stat.isSymbolicLink() || (i < parts.length - 1 ? !stat.isDirectory() : !stat.isFile())) throw Error('Unsafe input');
+    let current = root;
+    for (const part of parts.slice(0,-1)) {
+      current = path.join(current,part);
+      if (!(await fs.lstat(current)).isDirectory()) throw Error('Unsafe input');
     }
-    const file = await fs.open(current, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const before = await file.stat({bigint:true});
-      if (!before.isFile() || before.nlink !== 1n) throw Error('Unsafe input');
-      const bytes = await inputBytes(name,file.readFile(),this.observer(state));
-      const after = await fs.lstat(current, {bigint:true});
-      if (after.isSymbolicLink() || stamp(before) !== stamp(after)) throw Error('Changed input');
-      return {name, identity: stamp(after), hash: digest(bytes), textHash: digest(editorText(bytes))};
-    } finally {await file.close();}
+    const observed = await readInputFile(path.join(root,name),name,{
+      observeManifest:this.observer(state), manifestUnavailable:() => this.manifestUnavailable(state)
+    });
+    if (!observed) throw Error('Changed input');
+    const {identity,bytes} = observed;
+    return {name,identity,hash:digest(bytes),textHash:digest(editorText(bytes))};
   }
 
   private changed(uri: vscode.Uri): void {
@@ -355,8 +341,10 @@ export class ProjectLinks implements vscode.Disposable {
       const document = await opened.value, version = document.version;
       const record = state.inputs?.find(input => input.name === target.file);
       const range = new vscode.Range(target.span.start.line, target.span.start.character, target.span.end.line, target.span.end.character);
-      const verify = () => !!record && document.version === version && !this.documentChanged(state,record,document) &&
-        digest(document.getText(range)) === target.selectedHash;
+      const verify = () => !!record && !document.isClosed && document.uri.scheme === 'file' &&
+        document.version === version && !this.documentChanged(state,record,document) &&
+        digest(document.getText(range)) === target.selectedHash &&
+        matchesInput(root,record.name,document.uri.fsPath,record.identity,() => this.manifestUnavailable(state));
       const shown = await this.guarded(state, generation, () => vscode.window.showTextDocument(document), verify);
       if (!shown) {refuse(); return;}
       const editor = await shown.value;
@@ -365,7 +353,7 @@ export class ProjectLinks implements vscode.Disposable {
         if (!this.current(state) || state.generation !== generation || state.revision !== revision) return false;
         editor.revealRange(range);
         return true;
-      }, verify);
+      }, () => editor.document === document && verify());
       if (!selected?.value) refuse();
     } catch {await this.inputFailure(state, 'The source could not be verified or opened.'); refuse();}
   }
