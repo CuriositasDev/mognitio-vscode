@@ -37,6 +37,7 @@ export interface ExecutionHooks {
   beforeCommit?(): boolean;
   started?(): void;
   stream?(stream: 'stdout' | 'stderr', bytes: Buffer): void;
+  beforeStage?(): Promise<string[]>;
   beforePublication?(): Promise<boolean | string[]>;
   published?(artifact: ArtifactIdentity): void;
 }
@@ -122,6 +123,10 @@ export class ProjectSupervisor {
 
   endInput(): void {void this.request('eof', {}).catch(() => {});}
 
+  protect(added: string[]): Promise<void> {
+    return this.request('protect', {added});
+  }
+
   async cancel(): Promise<void> {
     if (!this.ended) await this.request('cancel', {});
   }
@@ -182,13 +187,14 @@ export class ProjectSupervisor {
         this.hooks?.started?.();
       } else if (message.type === 'stream' && ['stdout', 'stderr'].includes(message.stream)) {
         this.hooks?.stream?.(message.stream, Buffer.from(message.bytes, 'base64'));
-      } else if (message.type === 'publication') {
+      } else if (message.type === 'stage' || message.type === 'publication') {
         void (async () => {
           let decision: boolean | string[] = false;
-          try {decision = await this.hooks?.beforePublication?.() ?? false;} catch {}
+          const check = message.type === 'stage' ? this.hooks?.beforeStage : this.hooks?.beforePublication;
+          try {decision = await check?.() ?? false;} catch { /* Withhold permission. */ }
           const allowed = Array.isArray(decision) || decision;
           const workspaceFolders = Array.isArray(decision) ? decision : undefined;
-          if (!this.ended) await this.request('publish', {allowed, workspaceFolders}).catch(() => {});
+          if (!this.ended) await this.request(message.type, {allowed, workspaceFolders}).catch(() => {});
         })();
       } else if (message.type === 'published') {
         this.published = message.artifact;

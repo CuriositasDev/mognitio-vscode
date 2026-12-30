@@ -85,7 +85,6 @@ class Supervisor:
         self.cancelled = False
         self.finished = False
         self.executed = False
-        self.authorized = False
         self.publication_folders = None
         self.shutdown_acknowledged = False
         self.toolchain = None
@@ -93,7 +92,6 @@ class Supervisor:
         self.active = None
         self.records_started = False
         self.cleanup_confirmed = True
-        self.awaiting_publication = False
         self.gate = None
         self.approved = False
         self.selector = selectors.DefaultSelector()
@@ -222,23 +220,25 @@ class Supervisor:
                     self.stdin_queue.extend(raw)
             self.response(seq, {})
             return
-        if kind in ('launch', 'commit'):
+        if kind == 'protect':
+            # The host can learn about new protected roots after granting
+            # permission. Check them against the pinned destination in order.
+            if not self.finished and not self.cancelled:
+                try:
+                    self.target.protect(self.root, data['added'], self.publication_folders)
+                    self.publication_folders = self.target.folders
+                except Exception:
+                    self.cancelled = True
+            self.response(seq, {})
+            return
+        if kind in ('launch', 'stage', 'publication', 'commit'):
             if kind != self.gate:
                 self.response(seq, error='Unexpected operation checkpoint.')
             else:
                 self.approved = data.get('allowed') is True
+                if kind in ('stage', 'publication'):
+                    self.publication_folders = data.get('workspaceFolders')
                 self.gate = None
-                self.response(seq, {})
-            return
-        if kind == 'publish':
-            if not self.awaiting_publication:
-                self.response(seq, error='Publication is not awaiting authorization.')
-            else:
-                self.authorized = bool(data.get('allowed'))
-                self.publication_folders = data.get('workspaceFolders')
-                if not self.authorized:
-                    self.cancelled = True
-                self.awaiting_publication = False
                 self.response(seq, {})
             return
         if child is not None:
@@ -503,13 +503,20 @@ class Supervisor:
         self.poll_control(0, lambda _: None)
         return self.approved and not self.cancelled
 
-    def may_rename(self):
-        # Check the pipe again after the last destination and content checks.
-        self.poll_control(0, lambda _: None)
+    def may_write(self):
+        # Check for revocation after the filesystem checks, just before
+        # creating the staging directory or renaming the completed artifact.
+        while not self.cancelled:
+            sequence = self.sequence
+            self.poll_control(0, lambda _: None)
+            if self.incoming:
+                # A large workspace update can span several reads.
+                self.poll_control(0.02, lambda _: None)
+            elif self.sequence == sequence:
+                break
         return not self.cancelled
 
     def execute(self, data):
-        self.awaiting_publication = False
         command = data['command']
         if command not in ('run', 'test', 'build'):
             raise ValueError('Invalid project command.')
@@ -583,31 +590,24 @@ class Supervisor:
             result.update(status='pending', error='Verification cleanup could not be confirmed.')
         if command == 'build' and rc == 0 and not self.cancelled and not outcome.get('descendants'):
             try:
-                self.target.stage(generated)
-                while not self.target.try_lock():
+                if not self.checkpoint('stage') or self.publication_folders is None:
+                    result['status'] = 'cancelled'
+                    return result
+                self.target.stage(generated, self.publication_folders, self.may_write)
+                while not self.cancelled and not self.target.try_lock():
                     self.poll_control(0.02, lambda _: None)
-                    if self.cancelled:
-                        break
-                if not self.cancelled:
-                    self.awaiting_publication = True
-                    self.send({'type': 'publication'})
-                    while self.awaiting_publication and not self.cancelled:
-                        self.poll_control(0.02, lambda _: None)
-                    # Drain cancellation/EOF already available before final rename.
-                    self.poll_control(0, lambda _: None)
-                    if not self.cancelled and self.authorized:
-                        self.target.revalidate(self.publication_folders if self.publication_folders is not None else data['workspaceFolders'])
-                        self.check_inputs(inputs)
-                        # The first grant supplies current protected roots. The
-                        # final host check closes the stale-grant window during
-                        # input validation. Revocation remains live up to rename.
-                        if not self.checkpoint('commit'):
-                            self.cancelled = True
-                        else:
-                            artifact = self.target.publish(self.may_rename)
-                            if artifact is not None:
-                                result['artifact'] = artifact
-                                self.send({'type': 'published', 'artifact': result['artifact']})
+                if not self.checkpoint('publication'):
+                    self.cancelled = True
+                else:
+                    self.target.revalidate(self.publication_folders)
+                    self.check_inputs(inputs)
+                    if not self.checkpoint('commit'):
+                        self.cancelled = True
+                    else:
+                        artifact = self.target.publish(self.may_write)
+                        if artifact is not None:
+                            result['artifact'] = artifact
+                            self.send({'type': 'published', 'artifact': result['artifact']})
                 if self.cancelled:
                     result['status'] = 'cancelled'
             except Exception as exc:

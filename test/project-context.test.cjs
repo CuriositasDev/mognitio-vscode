@@ -42,7 +42,10 @@ async function fixture(t, names=['src/example.mgn','src/other.mgn']) {
     return action;
   }};
   const api=load(workspace,window);
-  const prepare=(validate=async()=>{},guard=()=>{}) => api.prepareInputs(state,guard,validate,0);
+  const prepare=(validate=async()=>{},guard=()=>{}) => api.prepareInputs(state,guard,async saved=>{
+    await validate(saved);
+    return ()=>true;
+  },0);
   return {root,api,docs,state,workspace,window,prepare,saves,prompts};
 }
 
@@ -243,6 +246,19 @@ test('pseudoterminal separates streaming UTF-8, control escapes, line input, EOF
   assert.match(output,/Exit code 5/);
   assert(!output.includes('compiler'));
 });
+for(const dirty of [false,true])test('a stale workspace after validation blocks '+(dirty?'save':'snapshot approval'),async t=>{
+  const f=await fixture(t,['src/example.mgn']);
+  f.docs[0].isDirty=dirty;
+  let checks=0;
+  await assert.rejects(f.api.prepareInputs(f.state,()=>{},async()=>{
+    if(++checks===2)throw Error('Overlap on rediscovery');
+    return ()=>false;
+  },0),/Overlap on rediscovery/);
+  assert.equal(checks,2);
+  assert.deepEqual(f.saves,[]);
+  assert.equal(f.prompts.length,dirty?1:0);
+});
+
 test('a retargeted workspace alias cannot redirect the approved document save',async t=>{
   const f=await fixture(t,['src/example.mgn']);
   const alias=path.join(f.root,'workspace'),other=path.join(f.root,'other');
@@ -251,6 +267,14 @@ test('a retargeted workspace alias cannot redirect the approved document save',a
   await fs.writeFile(foreign,'unrelated');
   await fs.symlink(f.root,alias);
   f.state.project.folder=alias;
+  const history=f.state.history=new f.api.Candidates();
+  history.observe(toml('example'));
+  history.args=['previous'];
+  const file=path.join(f.root,'app');
+  await fs.writeFile(file,'artifact');
+  const {dev,ino}=await fs.stat(file,{bigint:true});
+  await history.remember({path:file,dev:String(dev),ino:String(ino)},history.generation);
+  t.after(()=>history.forget());
   const doc=f.docs[0];
   doc.uri=uri(path.join(alias,'src/example.mgn'));
   doc.save=async()=>{f.saves.push(doc.uri.fsPath);await fs.writeFile(doc.uri.fsPath,'edited');doc.isDirty=false;return true;};
@@ -262,4 +286,8 @@ test('a retargeted workspace alias cannot redirect the approved document save',a
   assert.deepEqual(f.saves,[]);
   assert.equal(result.status,'rejected');
   assert.match(result.reason.message,/destination|project changed/i);
+  await fs.unlink(alias);
+  await fs.symlink(f.root,alias);
+  history.observe(toml('example'));
+  assert.deepEqual([history.args,history.previous(file)],[[],undefined]);
 });

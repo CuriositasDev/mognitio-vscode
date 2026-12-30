@@ -41,8 +41,15 @@ export class ProjectCommands {
 
   foldersChanged(event: vscode.WorkspaceFoldersChangeEvent): void {
     this.workspaceGeneration++;
-    // A grant covers one protected workspace set. Revoke it even on additions.
-    for (const task of this.active.values()) if (task.publishing) task.cancel();
+    // Removal cannot enlarge another project's protected area. Additions
+    // must reach the process holding the destination, even after a grant.
+    if (event.added.length) {
+      for (const task of this.active.values()) {
+        if (!task.publishing || !task.supervisor) continue;
+        if (event.added.some(f => f.uri.scheme !== 'file' || f.uri.authority)) task.cancel();
+        else void task.supervisor.protect(event.added.map(f => f.uri.fsPath)).catch(task.cancel);
+      }
+    }
     for (const removed of event.removed) {
       for (const task of this.active.values()) if (task.project.folder === removed.uri.fsPath) task.cancel();
       for (const state of this.states.values()) if (state.project.folder === removed.uri.fsPath) this.drop(state);
@@ -106,7 +113,10 @@ export class ProjectCommands {
         source.dispose();
         this.active.delete(project.key);
         const state = this.states.get(project.key);
-        if (state && !state.history.retained) this.drop(state);
+        if (state) {
+          state.saved = undefined;
+          if (!state.history.retained) this.drop(state);
+        }
       }
     } catch (e) {
       if (e instanceof Cancelled || this.closed) return;
@@ -152,16 +162,24 @@ export class ProjectCommands {
     guard();
     const state = await this.stateFor(project);
     const initialRevision = state.revision;
+    const saved = new Set<string>();
+    state.saved = saved;
     const {history} = state;
     const verifyRoot = async () => {
-      guard();
-      const now = await discover(folders());
-      if (!now.projects.some(p => p.key === key && p.root === root && p.folder === folder && p.source === project.source)) {
-        this.drop(state);
-        throw new Error('The selected project changed or its sources overlap another project.');
+      for (;;) {
+        guard();
+        const membership = this.workspaceGeneration;
+        const now = await discover(folders());
+        guard();
+        if (membership !== this.workspaceGeneration) continue;
+        if (!now.projects.some(p => p.key === key && p.root === root && p.folder === folder && p.source === project.source)) {
+          this.drop(state);
+          throw new Error('The selected project changed or its sources overlap another project.');
+        }
+        await state.refresh();
+        guard();
+        if (membership === this.workspaceGeneration) return () => membership === this.workspaceGeneration;
       }
-      await state.refresh();
-      guard();
     };
     await verifyRoot();
     report('Checking the project and CLI');
@@ -191,13 +209,14 @@ export class ProjectCommands {
     const validation = (saved: boolean): SupervisorValidation => ({workspaceFolders:folders(), output,
       expectedEntry:saved ? entry : undefined});
     const validate = async (saved: boolean) => {
-      await verifyRoot();
-      checkSelection();
+      // Discovery and supervisor validation must cover the same workspace.
       for (;;) {
-        const membership = this.workspaceGeneration;
+        const current = await verifyRoot();
+        checkSelection();
+        if (!current()) continue;
         await sup.validate(validation(saved));
         checkSelection();
-        if (membership === this.workspaceGeneration) break;
+        if (current()) return current;
       }
     };
     for (;;) {
@@ -217,14 +236,22 @@ export class ProjectCommands {
       await Promise.race([terminal.ready, new Promise<void>(resolve => token.onCancellationRequested(() => resolve()))]);
       checkSelection();
       terminal.note(titleOf(command) + ' · ' + root + ' · CLI ' + cli.version + ' · ' + cli.build);
-      const saved = new Set<string>();
       let approvedRevision = initialRevision;
       const attempt = async () => {
         const snapshot = await prepareInputs(state,checkSelection,validate,approvedRevision,saved);
         checkSelection();
         const revision = state.revision;
-        const membership = this.workspaceGeneration;
-        let grant: number | undefined;
+        const checkDestination = async () => {
+          report('Checking output destination');
+          for (;;) {
+            const current = await verifyRoot();
+            checkSelection();
+            checkLocation(state);
+            if (!current()) continue;
+            task.publishing = true;
+            return folders();
+          }
+        };
         const tracking: NonNullable<ProjectState['executing']> = {
           stamps:snapshot.stamps, changed:false,
           manifestChanged: current => {
@@ -237,8 +264,8 @@ export class ProjectCommands {
         const result = await sup.execute({...validation(true),command,args,inputs:snapshot.files},{
           beforeLaunch: () => {
             checkSelection();
-            checkLocation(project);
-            return membership === this.workspaceGeneration && !tracking.changed &&
+            checkLocation(state);
+            return snapshot.current() && !tracking.changed &&
               state.revision === revision && ![...documents(project).values()].some(doc => doc.isDirty);
           },
           started: () => {
@@ -249,19 +276,12 @@ export class ProjectCommands {
             }
           },
           stream:terminal.stream,
-          beforePublication: async () => {
-            report('Checking output destination');
-            await verifyRoot();
-            checkSelection();
-            checkLocation(project);
-            grant = this.workspaceGeneration;
-            task.publishing = true;
-            return folders();
-          },
+          beforeStage: checkDestination,
+          beforePublication: checkDestination,
           beforeCommit: () => {
             checkSelection();
-            checkLocation(project);
-            return task.publishing === true && grant === this.workspaceGeneration;
+            checkLocation(state);
+            return task.publishing === true;
           }
         });
         return {snapshot,tracking,result};
@@ -271,7 +291,7 @@ export class ProjectCommands {
         state.executing = undefined;
         executing = false;
         checkSelection();
-        checkLocation(project);
+        checkLocation(state);
         report('Reviewing changed inputs');
         // Require new approval even if an intervening edit was auto-saved.
         approvedRevision = -1;

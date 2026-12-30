@@ -72,6 +72,7 @@ export class ProjectState implements vscode.Disposable {
   readonly subscriptions: vscode.Disposable[] = [];
   private timeline = Promise.resolve();
   revision = 0;
+  saved?: Set<string>;
   disposed = false;
   executing?: {
     stamps: Map<string,string>, changed: boolean,
@@ -80,10 +81,11 @@ export class ProjectState implements vscode.Disposable {
 
   constructor(readonly project: Project, private directory: FileHandle,
               private onIdle?: (state: ProjectState) => void) {
-    const capture = (doc: vscode.TextDocument, edited: boolean) => {
+    const capture = (doc: vscode.TextDocument, edited: boolean, saved = false) => {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
       if (!name) return;
+      if (saved) this.saved?.add(name);
       if (edited) {
         this.revision++;
         if (this.executing) this.executing.changed = true;
@@ -99,7 +101,7 @@ export class ProjectState implements vscode.Disposable {
     };
     this.subscriptions.push(
       vscode.workspace.onDidChangeTextDocument(e => capture(e.document, e.contentChanges.length > 0)),
-      vscode.workspace.onDidSaveTextDocument(d => capture(d, false)),
+      vscode.workspace.onDidSaveTextDocument(d => capture(d, false, true)),
       vscode.workspace.onDidOpenTextDocument(d => capture(d, d.isDirty)),
       vscode.workspace.onDidCloseTextDocument(d => capture(d, false))
     );
