@@ -15,6 +15,7 @@ import { compatibleVersion, selectedClientCapabilities, contains } from './polic
 import { guardedTransports } from './transport';
 import { DiagnosticGate } from './diagnostics';
 import { ManifestBaseline, ManifestDiagnostics } from './manifest';
+import type { ManifestObserver } from './projectContext';
 
 const execute = promisify(execFile);
 class Client extends LanguageClient {
@@ -93,6 +94,7 @@ export class Session {
     readonly selector: DocumentSelector,
     readonly output: vscode.LogOutputChannel,
     readonly expected: string | undefined,
+    private readonly manifestFor?: (folder: string) => ManifestObserver | undefined,
   ) {}
   async setRootlessDocuments(documents: readonly vscode.TextDocument[]): Promise<void> {
     const client = this.client;
@@ -160,19 +162,34 @@ export class Session {
   }
   private async manifestDisk(): Promise<string | undefined> {
     if (!this.folder) return undefined;
+    const folder = this.folder.uri.fsPath;
+    const observe = this.manifestFor?.(folder);
+    const read = this.readManifest(folder,!!observe);
+    // Only retain the bounded text while a command or its candidates exist.
+    // Reopening the path after hashing could miss an intervening entry.
+    if (observe) observe(read.then(result => {
+      if (result?.text === undefined) throw new Error('The project manifest could not be observed.');
+      return result.text;
+    }));
+    return (await read)?.hash;
+  }
+  private async readManifest(folder: string, capture: boolean) {
     try {
-      const file = await fs.open(path.join(this.folder.uri.fsPath, 'mognitio.toml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const file = await fs.open(path.join(folder, 'mognitio.toml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await file.stat();
         if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return undefined;
         const hash = createHash('sha256'), buffer = new Uint8Array(64 * 1024);
+        const chunks: Buffer[] | undefined = capture ? [] : undefined;
         let total = 0;
         while (true) {
           const {bytesRead} = await file.read(buffer, 0, buffer.length, null);
-          if (!bytesRead) return hash.digest('hex');
+          if (!bytesRead) return {hash:hash.digest('hex'), text:chunks && Buffer.concat(chunks).toString('utf8')};
           total += bytesRead;
           if (total > 4 * 1024 * 1024) return undefined;
-          hash.update(buffer.subarray(0, bytesRead));
+          const chunk = buffer.subarray(0, bytesRead);
+          hash.update(chunk);
+          chunks?.push(Buffer.from(chunk));
         }
       } finally {await file.close();}
     } catch {return undefined;}

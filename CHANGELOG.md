@@ -8,8 +8,9 @@
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
 - Recheck project and source folder aliases before saving or starting a command. Ask for confirmation again after external input changes and include auto-saved files.
 - Clear previous arguments and replacement candidates when a project root or entry changes, including changes observed by compiler links or the command supervisor.
-- Invalidate approvals and compiler links when the project picker detects a different root, even if you cancel the picker.
-- Verify saved text before accepting a delayed Auto Save notification.
+- Invalidate approvals and compiler links when a project changes roots, loses its manifest or overlaps another source tree, even if you cancel the picker.
+- Account for manifest changes seen during saves, diagnostic checks and input verification, even when the previous entry is restored.
+- Verify saved text before accepting a delayed Auto Save notification. Recheck the CLI and output destination before requesting the next save.
 - Wait for pending manifest checks before publishing a build. Validate the newly selected output path, report conflicting source folders and keep independent builds running across successive folder removals.
 - Recheck compiler links during navigation and reject a replaced source file even when its contents match.
 - Keep cancellation responsive during CLI selection and startup. Distinguish confirmed publication from an unknown build result if the supervisor disconnects.

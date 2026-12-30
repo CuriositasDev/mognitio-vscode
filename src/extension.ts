@@ -18,10 +18,12 @@ let reportedConflicts = '';
 async function reconcile(): Promise<void> {
   const wanted = new Map<string, {folder?: vscode.WorkspaceFolder, selector: DocumentSelector, documents?: readonly vscode.TextDocument[]}>();
   const folders = [...(vscode.workspace.workspaceFolders ?? [])].filter(f => f.uri.scheme === 'file');
-  const roots = await Promise.all(folders.map(async f => {
-    try {return await fs.realpath(path.join(f.uri.fsPath, 'src'));}
-    catch {return path.resolve(f.uri.fsPath, 'src');}
-  }));
+  const observed = vscode.workspace.isTrusted && projects?.inspectWorkspace(folders.map(f => f.uri.fsPath)).observed;
+  const roots = observed ? observed.map((p,i) => p?.source ?? path.resolve(folders[i].uri.fsPath, 'src')) :
+    await Promise.all(folders.map(async f => {
+      try {return await fs.realpath(path.join(f.uri.fsPath, 'src'));}
+      catch {return path.resolve(f.uri.fsPath, 'src');}
+    }));
   const rejected = conflicts(roots);
   const environment = unsupportedEnvironment(process.platform, process.arch, vscode.env.remoteName);
   if (environment !== reportedEnvironment) {
@@ -61,7 +63,7 @@ async function reconcile(): Promise<void> {
     expected = JSON.parse(await fs.readFile(process.env.MOGNITIO_EXPECTED_IDENTITY, 'utf8')).version;
   }
   for (const [key, config] of wanted) if (!sessions.has(key)) {
-    const session = new Session(key, config.folder, config.selector, output, expected);
+    const session = new Session(key, config.folder, config.selector, output, expected, folder => projects?.manifestFor(folder));
     sessions.set(key, session);
     try {
       await session.start();

@@ -45,7 +45,7 @@ async function accountSave(state: ProjectState, item: Item, expected: string): P
   try {text = item.doc.getText();} catch {return;}
   if (typeof text !== 'string') return;
   return state.review ? state.review.account(item.name,item.doc.uri.fsPath,text,expected) :
-    verifiedSave(item.doc.uri.fsPath,text);
+    verifiedSave(item.doc.uri.fsPath,text,state.observeManifest);
 }
 
 function unchanged(state: ProjectState, revision: number, items: Item[]): boolean {
@@ -120,11 +120,21 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         }
         if ((state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {changed = true; continue confirm;}
         if (!item.doc.isDirty) {saved.add(item.name); continue;}
-        checkSaveTarget(state,item,stamps.get(item.name)!);
-        // Save accounting can yield after validation. Recheck its grant in the
-        // same extension-host turn as save(), after all document and path checks.
         guard();
         if (!valid?.()) {changed = true; continue confirm;}
+        // Notification and save accounting can outlive the full validation.
+        // Recheck CLI and output conditions, then keep the remaining checks
+        // synchronous with the save request.
+        valid = await validate(false);
+        guard();
+        if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version) ||
+            (state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {
+          changed = true; continue confirm;
+        }
+        if (!item.doc.isDirty) {saved.add(item.name); continue;}
+        checkSaveTarget(state,item,stamps.get(item.name)!);
+        guard();
+        if (!valid()) {changed = true; continue confirm;}
         if (!await item.doc.save()) throw new Error('Save failed or was cancelled: ' + item.name);
         saved.add(item.name);
         accounted.add(item.name);
@@ -152,7 +162,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       await state.review?.settled();
       guard();
       if (!sameInputs(stamps,latest)) {changed = true; continue;}
-      const inputs = await snapshot(root, latest);
+      const inputs = await snapshot(root, latest, state.observeManifest);
       guard();
       if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
       if (state.review?.changed) {changed = true; continue;}

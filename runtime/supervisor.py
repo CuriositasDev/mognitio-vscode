@@ -296,7 +296,11 @@ class Supervisor:
             else:
                 raise ValueError('Unknown control request.')
         except Exception as exc:
-            self.response(seq, error=str(exc))
+            folder = getattr(exc, 'workspace_folder', None)
+            if kind == 'validate' and folder is not None:
+                self.send({'type': 'response', 'seq': seq, 'error': str(exc), 'workspaceFolder': folder})
+            else:
+                self.response(seq, error=str(exc))
 
     def check_root(self):
         try:
@@ -314,7 +318,10 @@ class Supervisor:
         with os.fdopen(fd, 'rb') as stream:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError('Unsafe project manifest.')
-            project = tomllib.load(stream)['project']
+            self.compare_entry(stream.read(), expected)
+
+    def compare_entry(self, raw, expected):
+        project = tomllib.loads(raw.decode('utf-8'))['project']
         if any(project.get(k) != v for k, v in expected.items()):
             self.send({'type': 'invalidated', 'reason': 'entry'})
             raise ValueError('The project entry changed. Confirm the operation again.')
@@ -522,6 +529,9 @@ class Supervisor:
                 if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                     raise ValueError('Unsafe project input.')
                 content = stream.read()
+                # This read can see a different entry than the earlier check.
+                if name == 'mognitio.toml' and self.expected_entry and content != raw:
+                    self.compare_entry(content, self.expected_entry)
                 after = os.fstat(stream.fileno())
             stamp = lambda item: (item.st_dev,item.st_ino,item.st_mode,item.st_nlink,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
             current = os.lstat(filename)
@@ -575,7 +585,15 @@ class Supervisor:
         if not isinstance(args, list) or any(not isinstance(x, str) or '\0' in x for x in args):
             raise ValueError('Invalid program arguments.')
         inputs = {name: base64.b64decode(raw, validate=True) for name, raw in data['inputs'].items()}
-        self.validate(data)
+        try:
+            self.validate(data)
+        except ValueError as error:
+            # No child has started. Let the host decide whether the failed
+            # folder is still in the workspace before allowing another attempt.
+            folder = getattr(error, 'workspace_folder', None)
+            if folder is None:
+                raise
+            return {'status': 'retry', 'workspaceFolder': folder, 'error': str(error), 'outputComplete': True}
         if not data.get('expectedEntry'):
             try:
                 project = tomllib.loads(inputs['mognitio.toml'].decode('utf-8'))['project']
