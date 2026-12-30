@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
-import {documents, InputReview} from './projectInputs';
+import {documents, InputReview, watchInputs} from './projectInputs';
 import {constants, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
 import {currentInput, editorStamp, entryOf, inputStamp, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
@@ -130,22 +130,27 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       vscode.workspace.onDidOpenTextDocument(d => capture(d, d.isDirty)),
       vscode.workspace.onDidCloseTextDocument(d => capture(d, false))
     );
-    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(project.folder), '{mognitio.toml,src/**/*}'));
-    const event = (uri: vscode.Uri, kind: 'create' | 'change' | 'delete') => {
+    this.subscriptions.push(...watchInputs(project.root,project.folder,(name,kind,file) => {
       if (this.disposed) return;
-      const name = relativeInput(project, uri.fsPath);
-      if (!name) return;
-      const removed = kind === 'delete';
-      const value = this.review ? this.review.observe(name,uri.fsPath,kind) :
-        removed ? undefined : currentInput(uri.fsPath,name,this);
-      if (name === manifest) {
-        if (removed) this.forgetEntry();
-        this.disk();
+      if (name !== manifest && !name.endsWith('.mgn')) {
+        if (kind === 'change') return;
+        const prefix = name && name + path.sep;
+        this.review?.directoryChanged(prefix);
+        for (const input of this.executing?.stamps.keys() ?? []) {
+          if (input.startsWith(prefix)) {diskInput(input); break;}
+        }
+        return;
       }
+      if (name === manifest && kind === 'delete') {
+        if (this.lostRoot) this.lostRoot(project,'The project manifest was removed or replaced.');
+        else this.forgetEntry();
+        return;
+      }
+      const value = this.review ? this.review.observe(name,file,kind) :
+        kind === 'delete' ? undefined : currentInput(file,name,this);
+      if (name === manifest) this.disk();
       diskInput(name,value);
-    };
-    this.subscriptions.push(watcher, watcher.onDidChange(u => event(u,'change')),
-      watcher.onDidCreate(u => event(u,'create')), watcher.onDidDelete(u => event(u,'delete')));
+    }));
   }
 
   beginReview() {

@@ -26,6 +26,12 @@ CAPTURE = 1024 * 1024
 MAX_INPUT_SCANS = 4
 
 
+def source_parents(name):
+    while os.sep in name:
+        name = name.rsplit(os.sep, 1)[0]
+        yield name
+
+
 class OperationCancelled(Exception):
     pass
 
@@ -113,6 +119,7 @@ class Supervisor:
         self.shutdown_acknowledged = False
         self.toolchain = None
         self.target = None
+        self.source_moves = None
         self.active = None
         self.records_started = False
         self.cleanup_confirmed = True
@@ -126,8 +133,8 @@ class Supervisor:
         self.record_path = os.path.join(runtime_directory(), self.root_key + '-' + operation + '.json')
         if pending(root):
             raise ValueError('A previous operation cleanup remains unconfirmed.')
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.prctl(36, 1, 0, 0, 0) != 0:
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        if self.libc.prctl(36, 1, 0, 0, 0) != 0:
             raise OSError('Cannot enable child subreaper.')
         self.record('active')
 
@@ -584,7 +591,7 @@ class Supervisor:
                         pass
                     pipe.close()
 
-    def collect_sources(self, actual):
+    def collect_sources(self, actual, unvisited):
         source = os.path.join(self.root, 'src')
         try:
             directory = os.lstat(source)
@@ -599,9 +606,10 @@ class Supervisor:
         for parent, directories, files in os.walk(source, onerror=walk_error, followlinks=False):
             if any(os.path.islink(os.path.join(parent, name)) for name in directories + files):
                 raise ValueError('Source links are not supported.')
-            for name in files:
-                if name.endswith('.mgn'):
-                    actual.add(os.path.relpath(os.path.join(parent, name), self.root))
+            relative = os.path.relpath(parent, self.root)
+            unvisited.discard(relative)
+            unvisited.update(os.path.join(relative, name) for name in directories)
+            actual.update(os.path.join(relative, name) for name in files if name.endswith('.mgn'))
 
     def check_inputs(self, inputs, baseline=None):
         expected = set(inputs)
@@ -610,17 +618,17 @@ class Supervisor:
             self.check_root()
             self.check_entry(self.expected_entry)
             actual = {'mognitio.toml'}
+            unvisited = set()
             try:
-                self.collect_sources(actual)
+                self.collect_sources(actual, unvisited)
                 break
             except FileNotFoundError as error:
-                # A partial walk proves additions, not the absence of files
-                # we have not reached. Keep those additions across retries.
-                changed.update(actual - expected)
                 if not error.filename:
                     raise
-                prefix = os.path.relpath(error.filename, self.root) + os.sep
-                changed.update(name for name in expected if name.startswith(prefix))
+                # A listed child that vanished is known missing. Only the
+                # remaining unexplored subtrees are still unknown.
+                unvisited.discard(os.path.relpath(error.filename, self.root))
+                changed.update(name for name in expected ^ actual if unvisited.isdisjoint(source_parents(name)))
         else:
             raise InputScanLimit('The source tree keeps changing. Retry the command.')
         changed.update(expected ^ actual)
@@ -665,6 +673,20 @@ class Supervisor:
         self.poll_control(0, lambda _: None)
         return self.approved and not self.cancelled
 
+    def watch_source_moves(self, inputs):
+        # Moving an entire subtree away and back leaves file stamps intact.
+        # VS Code can batch both events until after publication. One Linux
+        # queue covers only the input directories themselves, not child writes.
+        fd = self.libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), 'Cannot monitor source directories.')
+        self.source_moves = os.fdopen(fd, 'rb', buffering=0)
+        mask = 0x400 | 0x800 | 0x01000000 | 0x02000000  # DELETE_SELF, MOVE_SELF, ONLYDIR, DONT_FOLLOW
+        for directory in {parent for name in inputs for parent in source_parents(name)}:
+            path = os.path.join(self.root, directory)
+            if self.libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
+                raise OSError(ctypes.get_errno(), 'Cannot monitor source directory.', path)
+
     def may_write(self):
         # Check for revocation after the filesystem checks, just before
         # creating the staging directory or renaming the completed artifact.
@@ -684,6 +706,8 @@ class Supervisor:
                         continue
                 self.cancelled = True
                 self.cancel_reason = self.cancel_reason or 'The protected area changed or could not be verified: ' + str(error)
+        if not self.cancelled and self.source_moves.read(4096):
+            raise InputsChanged('A source directory moved.', [])
         return not self.cancelled
 
     def execute(self, data):
@@ -733,6 +757,11 @@ class Supervisor:
         if not approved or changed_paths:
             return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,
                     'changedPaths': changed_paths}
+        if command == 'build':
+            try:
+                self.watch_source_moves(inputs)
+            except OSError as error:
+                return {'status': 'cancelled', 'error': str(error), 'outputComplete': True}
         outcome = self.run_child(argv, self.root, command)
         rc = outcome['exitCode']
         result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}
@@ -827,6 +856,8 @@ class Supervisor:
         return result
 
     def close(self):
+        if self.source_moves:
+            self.source_moves.close()
         if self.target:
             self.target.close()
         if self.toolchain:

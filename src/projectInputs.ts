@@ -1,7 +1,42 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
-import {changedPaths, currentInput, editorStamp, type InputsChanged, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
+import {changedPaths, currentInput, editorStamp, type InputsChanged, manifest, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
+
+export type DiskEvent = 'change' | 'create' | 'delete';
+type Listener = (name: string, kind: DiskEvent, file: string) => void;
+const watches = new Map<string,{listeners: Set<Listener>; subscriptions: vscode.Disposable[]}>();
+
+// Keep one watcher per path across commands and result terminals. Either
+// the real root or its workspace alias can be the only one notified.
+function subscribe(base: string, receive: Listener): vscode.Disposable {
+  let shared = watches.get(base);
+  if (!shared) {
+    const listeners = new Set<Listener>();
+    const pattern = new vscode.RelativePattern(vscode.Uri.file(base),'{mognitio.toml,src,src/**/*}');
+    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+    const event = (kind: DiskEvent) => (uri: vscode.Uri) => {
+      if (uri.scheme !== 'file') return;
+      const name = path.relative(base,uri.fsPath);
+      if (name && name !== manifest && name !== 'src' && !name.startsWith('src/')) return;
+      for (const listener of listeners) listener(name,kind,uri.fsPath);
+    };
+    const subscriptions = [watcher, watcher.onDidChange(event('change')),
+      watcher.onDidCreate(event('create')), watcher.onDidDelete(event('delete'))];
+    shared = {listeners,subscriptions};
+    watches.set(base,shared);
+  }
+  shared.listeners.add(receive);
+  return {dispose() {
+    if (!shared.listeners.delete(receive) || shared.listeners.size) return;
+    watches.delete(base);
+    for (const item of shared.subscriptions) item.dispose();
+  }};
+}
+
+export function watchInputs(root: string, folder: string, receive: Listener): vscode.Disposable[] {
+  return [...new Set([root,folder])].map(base => subscribe(base,receive));
+}
 
 export function documents(project: Project, review?: InputReview): Map<string, vscode.TextDocument> {
   const result = new Map<string, vscode.TextDocument>();
@@ -36,6 +71,7 @@ export class InputReview {
   private moved?: string;
   private stamps?: Map<string,string>;
   private initialStamps = new Map<string,string | undefined>();
+  private initialScans: InputsChanged[] = [];
   private pending = new Set<Promise<string | undefined>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
@@ -101,24 +137,35 @@ export class InputReview {
     for (const name of changedPaths(before,current)) this.record(name,before.has(name) ? current.get(name) : undefined);
   }
 
-  interrupted({paths,directory,partial}: InputsChanged): void {
-    // Only compare files the interrupted scan actually reached. Before
-    // the first complete scan, retain the earliest stamp for each input.
-    for (const [name,value] of partial ?? []) {
+  // A rename target may first appear in a retry that is itself interrupted.
+  private additions(current: ReadonlyMap<string,string>): void {
+    for (const scan of this.initialScans) {
+      for (const name of current.keys()) if (scan.absent(name)) this.record(name,undefined,false);
+    }
+  }
+
+  interrupted(scan: InputsChanged): void {
+    if (!this.stamps && scan.partial) {
+      this.additions(scan.partial);
+      this.initialScans.push(scan);
+    }
+    for (const [name,value] of scan.partial ?? []) {
       if (this.stamps) this.record(name,value);
       else if (!this.initialStamps.has(name)) this.initialStamps.set(name,value);
       else if (this.initialStamps.get(name) !== value) this.record(name,value);
     }
-    for (const name of paths) this.record(name);
-    if (!directory) return;
-    // Use the last complete scan for a missing subtree. During the first
-    // scan the directory itself may be the only known entry.
-    const prefix = directory + path.sep;
-    if (!this.stamps) {this.record(prefix); return;}
-    for (const name of this.stamps.keys()) if (name.startsWith(prefix)) this.record(name);
+    for (const name of scan.paths) {
+      if (this.stamps && name.endsWith(path.sep)) this.directoryChanged(name);
+      else this.record(name);
+    }
+    for (const name of this.stamps?.keys() ?? []) if (scan.absent(name)) this.record(name);
   }
 
-  observe(name: string, file: string, event: 'create' | 'change' | 'delete' = 'change'): string | undefined {
+  directoryChanged(prefix: string): void {
+    for (const name of this.stamps?.keys() ?? []) if (name.startsWith(prefix)) this.record(name);
+  }
+
+  observe(name: string, file: string, event: DiskEvent = 'change'): string | undefined {
     const value = event === 'delete' ? undefined : currentInput(file,name,this.tracking);
     this.record(name,value,event !== 'create');
     return value;
@@ -178,6 +225,8 @@ export class InputReview {
     // Compare drafts and partial scans with the first complete listing.
     // Allow a verified editor save of an existing input across the scan.
     if (!this.stamps) {
+      this.additions(current);
+      this.initialScans.length = 0;
       for (const [name,before] of this.initialStamps) {
         const after = this.proofs.get(name)?.value;
         const seen = current.get(name);

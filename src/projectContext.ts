@@ -255,8 +255,18 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
 
 // Only a known change to a project input can be resolved by fresh consent.
 export class InputsChanged extends Error {
-  constructor(readonly paths: string[], readonly directory?: string, readonly partial?: ReadonlyMap<string,string>) {
+  constructor(readonly paths: string[], readonly partial?: ReadonlyMap<string,string>,
+              private readonly unvisited?: ReadonlySet<string>) {
     super('Project inputs changed. Retry the command.');
+  }
+
+  // An interrupted walk says nothing about a listed but unread subtree.
+  absent(name: string): boolean {
+    if (!this.partial || this.partial.has(name)) return false;
+    for (let end = name.lastIndexOf(path.sep); end > 0; end = name.lastIndexOf(path.sep,end - 1)) {
+      if (this.unvisited?.has(name.slice(0,end))) return false;
+    }
+    return true;
   }
 }
 
@@ -284,17 +294,21 @@ export async function inspectInputs(root: string, tracking?: InputTracking) {
     if (!st.isDirectory() || await fs.realpath(dir) !== dir) throw new Error('Unsafe source directory: ' + dir);
     return fs.readdir(dir,{withFileTypes:true});
   };
-  const visit = async (name: string): Promise<void> => {
+  const unvisited = new Set(['src']);
+  try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
+  // Set iteration includes each child queued while processing its parent.
+  for (const name of unvisited) {
     const entries = await children(name).catch(error => {
-      if (missing(error)) throw new InputsChanged([],name,stamps);
+      if (missing(error)) throw new InputsChanged([name + path.sep],stamps,unvisited);
       throw error;
     });
     // Account for every source in this listing before descending. A lost
     // child directory must not hide its siblings later in the same listing.
+    unvisited.delete(name);
     const removed: string[] = [];
     for (const entry of entries) {
-      if (entry.isDirectory()) continue;
       const child = path.join(name, entry.name);
+      if (entry.isDirectory()) {unvisited.add(child); continue;}
       if (entry.isSymbolicLink()) throw new Error('Remove the link from the source tree: ' + child);
       if (!entry.name.endsWith('.mgn')) continue;
       try {await add(child);}
@@ -303,11 +317,8 @@ export async function inspectInputs(root: string, tracking?: InputTracking) {
         removed.push(child);
       }
     }
-    if (removed.length) throw new InputsChanged(removed,undefined,stamps);
-    for (const entry of entries) if (entry.isDirectory()) await visit(path.join(name,entry.name));
-  };
-  try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
-  await visit('src');
+    if (removed.length) throw new InputsChanged(removed,stamps,unvisited);
+  }
   // A file stamp covers edits and a directory stamp covers additions and
   // removals. Do no traversal or content reads in the final save turn.
   const current = (changed?: (name: string, value?: string) => void) => {
