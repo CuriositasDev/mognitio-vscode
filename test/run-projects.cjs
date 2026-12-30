@@ -78,7 +78,10 @@ async function drive(port,work,done) {
        assert.match(text,/Replace previous build/);
        assert.match(text,/another path to keep both/);
      }
-     await enter();
+     if(text.includes('Project inputs changed')){
+       assert.match(text,/Modified: src\/demo\.mgn/);
+       await key('Escape','Escape',27);
+     }else await enter();
     } else if(text.includes('Select one project folder') || /Mognitio · (Test|Run|Build) Project/.test(text)) {await wait(250);await enter();}
     else if(text.includes('Run Project ·')) {
      if(arg<3) {await down(); if(arg===2) {await down();arg++;}}

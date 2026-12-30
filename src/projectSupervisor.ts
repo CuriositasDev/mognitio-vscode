@@ -30,6 +30,7 @@ export interface ExecutionResult {
   status: 'finished' | 'cancelled' | 'failed' | 'pending' | 'retry';
   workspaceFolder?: string;
   inputsChanged?: boolean;
+  changedPaths?: string[];
   cleanupPending?: boolean;
   exitCode?: number;
   signal?: string;
