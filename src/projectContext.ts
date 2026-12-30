@@ -274,7 +274,7 @@ export async function listInputs(root: string, tracking?: InputTracking): Promis
   return (await inspectInputs(root,tracking)).stamps;
 }
 
-export async function inspectInputs(root: string, tracking?: InputTracking) {
+export async function inspectInputs(root: string, tracking?: InputTracking, subtree?: string) {
   const stamps = new Map<string,string>();
   const directories = new Map<string,string | undefined>();
   const add = async (name: string) => {
@@ -294,8 +294,10 @@ export async function inspectInputs(root: string, tracking?: InputTracking) {
     if (!st.isDirectory() || await fs.realpath(dir) !== dir) throw new Error('Unsafe source directory: ' + dir);
     return fs.readdir(dir,{withFileTypes:true});
   };
-  const unvisited = new Set(['src']);
-  try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
+  const unvisited = new Set([subtree ?? 'src']);
+  if (!subtree) {
+    try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
+  }
   // Set iteration includes each child queued while processing its parent.
   for (const name of unvisited) {
     const entries = await children(name).catch(error => {

@@ -240,7 +240,8 @@ export class ProjectOperation {
     if (!confirmedStderr || !terminal.available || state.disposed || !valid() ||
         [...documents(project).values()].some(d => d.isDirty)) return;
     const now = await listInputs(project.root,state);
-    if (terminal.available && !state.disposed && valid() && sameInputs(now,tracking.stamps)) {
+    await state.settled();
+    if (terminal.available && !state.disposed && !state.observing && valid() && sameInputs(now,tracking.stamps)) {
       this.host.resultLinks().attach(terminal.terminal,project.root,confirmedStderr,snapshot.files,terminal.write,
         terminal.cols,valid,project.folder,{key:project.key,stamps:snapshot.stamps});
     }

@@ -295,7 +295,7 @@ sys.addaudithook(observe)
  const script=phase==='rename'?publication:path.join(f.directory,['build','consume'].includes(phase)?'cli':'runtime/supervisor.py');
  const waitAt={
   saveCheck:'self.validate(data)',preflight:'self.validate(data)',compare:'content = stream.read()',validate:'self.validate(data)',build:'os.chmod(target,0o755)',
-  consume:'os.chmod(target,0o755)',
+  consume:'os.chmod(target,0o755)',monitor:'fd = self.libc.inotify_init1(',
   walk:'if any(os.path.islink(os.path.join(parent, name))',finalScan:'self.check_inputs(inputs, launch_stamps)',
   sourceOpen:'before = os.fstat(fd)',sourceRead:'content = stream.read()',
   autosave:'changed_paths = []',launch:'generated = os.path.join(self.toolchain.private_directory',
@@ -374,6 +374,10 @@ os.open = test_open
  hooks.deleted=(base,name)=>fire(deletions,name,base);
  const notify=name=>fire(observers,name);
  hooks.created=(name,base)=>fire(creations,name,base);
+ hooks.workspaceCreated=file=>{
+  const global=[...creations].filter(w=>!w.base);
+  assert.equal(global.length,1);global[0].fn(uri(file));
+ };
  hooks.saved=doc=>{for(const fn of saves)fn(doc);};
  hooks.edited=document=>{for(const fn of active)fn({document,contentChanges:[{text:document.getText()}]});};
  const other=path.join(f.directory,'other'),output=path.join(other,'src','app');
@@ -740,7 +744,7 @@ for(const notify of [false,true])for(const accept of [false,true]){
  });
 }
 
-for(const mode of ['file','directory','two retries'])test('initial rename shows both paths, '+mode,async t=>{
+for(const mode of ['file','directory','two retries','chain','chain with delete'])test('initial rename shows both paths, '+mode,async t=>{
  const h=await commandFixture(t,'validate'),directory=mode==='directory';
  const old=directory?sourceLibrary(h):path.join(h.f.root,'src/old.mgn');
  const second=path.join(h.f.root,'src/second.mgn');
@@ -752,7 +756,12 @@ for(const mode of ['file','directory','two retries'])test('initial rename shows 
  let pass=0;
  h.hooks.enumerate=name=>{if(name===path.join(h.f.root,'src'))pass++;};
  h.hooks.lstat=(file,...args)=>{
-  if(file===old)fs.renameSync(old,path.join(h.f.root,directory?'src/new':'src/new.mgn'));
+  const tmp=path.join(h.f.root,'src/tmp.mgn'),dest=path.join(h.f.root,directory?'src/new':'src/new.mgn');
+  if(file===old)fs.renameSync(old,mode.startsWith('chain')?tmp:dest);
+  if(file===tmp){
+   fs.renameSync(tmp,dest);
+   if(mode==='chain with delete')h.hooks.deleted(h.f.root,'src/tmp.mgn');
+  }
   if(file===second&&pass===2)fs.unlinkSync(file);
   return fs.promises.lstat(file,...args);
  };
@@ -764,6 +773,7 @@ for(const mode of ['file','directory','two retries'])test('initial rename shows 
  assert.match(detail,directory?/Changed directories: src\/lib\//:/Removed: src\/old\.mgn/);
  assert.match(detail,directory?/Added: src\/new\/helper\.mgn/:/Added: src\/new\.mgn/);
  if(mode==='two retries')assert.match(detail,/second\.mgn/);
+ if(mode.startsWith('chain'))assert.match(detail,/Temporary: src\/tmp\.mgn/);
  assert.doesNotMatch(detail,/demo\.mgn|untouched/);
 });
 
@@ -1858,6 +1868,121 @@ for(const mode of ['delete','create','silent swap','alias','real','real without 
  });
 }
 
+// A workspace-wide protection watcher can be the only observer. An entire
+// directory can also arrive as one event, without child notifications.
+for(const phase of ['saveCheck','consume'])for(const via of ['directory','workspace','notes']){
+ test('temporary subtree during '+phase+' via '+via,async t=>{
+  const single=via==='workspace',notes=via==='notes';
+  const name=single?'src/temp.mgn':'src/new/nested/'+(notes?'note.txt':'temp.mgn');
+  const h=await commandFixture(t,phase,name),state=await priorBuild(h);
+  const draft=phase==='saveCheck'&&h.edit(sourceName,'draft');
+  const before=fs.statSync(h.output).ino,dir=path.join(h.f.root,'src/new');
+  const file=path.join(h.f.root,name),temporary=path.join(h.f.directory,'temporary');
+  h.messages.length=0;
+  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+  await h.pause('build',async()=>{
+   if(!single)fs.mkdirSync(path.dirname(file),{recursive:true});
+   fs.writeFileSync(file,'intermediate');
+   if(single)h.hooks.workspaceCreated(file);
+   else h.hooks.created('src/new',h.f.root);
+   if(!draft)await consumeIntermediate(h);
+   else await state.review.settled();
+   fs.renameSync(single?file:dir,temporary);
+  });
+  assert.equal(fs.statSync(h.output).ino===before,!notes);
+  assert(state.history.previous(h.output));
+  if(notes)assert.match(h.messages.join(''),/Built /);
+  else if(draft){
+   assert(draft.isDirty);
+   assert.match(h.details.at(-1),/Temporary: src\/(new\/nested\/)?temp\.mgn/);
+  }else assert.match(h.messages.join(''),/cancelled.*inputs changed/i);
+ });
+}
+
+// VS Code may deliver nothing before the compiler exits. A directory
+// that had no inputs at launch can still receive a populated subtree.
+for(const mode of ['folder','source','note'])test('Build observes silent arrival, '+mode,async t=>{
+ const folder=mode==='folder',name=folder?'src/empty/new/extra.mgn':'src/empty/extra.'+(mode==='note'?'txt':'mgn');
+ const h=await commandFixture(t,'consume',name),outside=path.join(h.f.directory,'incoming');
+ fs.mkdirSync(path.join(h.f.root,'src/empty'));
+ const state=await priorBuild(h),before=fs.statSync(h.output).ino;
+ const target=path.join(h.f.root,name),at=folder?path.dirname(target):target;
+ if(folder)fs.mkdirSync(outside);
+ fs.writeFileSync(folder?path.join(outside,'extra.mgn'):outside,'intermediate');
+ h.messages.length=0;
+ await h.pause('build',async()=>{
+  fs.renameSync(outside,at);
+  await consumeIntermediate(h);
+  fs.renameSync(at,outside);
+ });
+ assert.equal(fs.statSync(h.output).ino===before,mode!=='note');
+ assert.match(h.messages.join(''),mode==='note'?/Built /:/cancelled.*inputs changed/i);
+ assert(state.history.previous(h.output));
+});
+
+test('Build rechecks a silent addition queued during launch preparation',async t=>{
+ const h=await commandFixture(t,'launch'),state=await priorBuild(h);
+ const before=fs.statSync(h.output).ino;
+ h.messages.length=0;
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('build',()=>{
+  const source=path.join(h.f.root,'src/temp.mgn');
+  fs.writeFileSync(source,'temporary');
+  fs.unlinkSync(source);
+ });
+ assert.match(h.details.at(-1),/Temporary: src\/temp\.mgn/);
+ assert.doesNotMatch(h.messages.join(''),/Exit code/);
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert(state.history.previous(h.output));
+});
+
+for(const accept of [true,false])test('Build registration precedes final approval, accept='+accept,async t=>{
+ const h=await commandFixture(t,'monitor'),state=await priorBuild(h);
+ const before=fs.statSync(h.output).ino;
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')&&!accept?undefined:action;
+ h.messages.length=0;
+ await h.pause('build',()=>h.edit(sourceName,'edited while registering'));
+ assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+ assert.equal(fs.statSync(h.output).ino!==before,accept);
+ assert.equal(fs.readFileSync(path.join(h.f.root,sourceName),'utf8'),accept?'edited while registering':'source snapshot\n');
+ if(!accept)assert.doesNotMatch(h.messages.join(''),/Exit code/);
+ assert(state.history.previous(h.output));
+});
+
+for(const swap of [false,true])test('Build diagnostics require a stable source tree, swap='+swap,async t=>{
+ const h=await commandFixture(t,'consume','src/lib/helper.mgn'),dir=sourceLibrary(h);
+ const script=path.join(h.f.directory,'cli');
+ fs.appendFileSync(script,"\nprint('mgn: src/lib/helper.mgn:1:1: type: invalid value [bytes 0,1)',file=sys.stderr);sys.exit(1)\n");
+ const helper=path.join(dir,'helper.mgn');
+ fs.writeFileSync(helper,swap?'original':'intermediate');
+ await h.pause('build',async()=>{
+  if(swap){fs.renameSync(dir,dir+'.away');fs.mkdirSync(dir);fs.writeFileSync(helper,'intermediate');}
+  await consumeIntermediate(h);
+  if(swap){fs.unlinkSync(helper);fs.rmdirSync(dir);fs.renameSync(dir+'.away',dir);}
+ });
+ assert.match(h.messages.join(''),/invalid value/);
+ assert.match(h.messages.join(''),/Exit code 1/);
+ assert.equal(h.commands.links.results.size,swap?0:1);
+});
+
+for(const kind of ['create','delete'])test('initial directory event survives enumeration, '+kind,async t=>{
+ const h=await commandFixture(t,'validate'),dir=sourceLibrary(h);
+ h.hooks.enumerate=name=>{
+  if(name!==dir)return;
+  h.hooks.enumerate=undefined;
+  fs.renameSync(dir,path.join(h.f.directory,'old'));
+  if(kind==='delete')h.hooks.deleted(h.f.root,'src/lib');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir,'helper.mgn'),'different');
+  if(kind==='create')h.hooks.created('src/lib',h.f.root);
+ };
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.commands.run('test');
+ assert.deepEqual(h.errors,[]);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert.match(h.details.at(-1),/src\/lib\//);
+});
+
 test('Build checks source moves at the last rename even without editor events',async t=>{
  const h=await commandFixture(t,'rename'),dir=sourceLibrary(h);
  const state=await priorBuild(h),before=fs.statSync(h.output).ino;
@@ -2124,7 +2249,11 @@ for(const method of ['lstat','open'])for(const name of [manifestName,sourceName]
    await h.hooks.provider.handleTerminalLink(link);
   });
   assert(missed);
-  assert.equal(fs.statSync(h.output).ino===original,name===manifestName);
+  // Restoring a source queues a move even without an editor notification.
+  // Both moves stop publication, but only the manifest invalidates history.
+  assert.equal(fs.statSync(h.output).ino,original);
+  if(name===sourceName)assert.match(h.messages.join(''),/cancelled.*inputs changed/i);
+  assert.equal(!!state.history.previous(h.output),name!==manifestName);
   assert.equal(state.history.retained,name!==manifestName);
  });
 }
