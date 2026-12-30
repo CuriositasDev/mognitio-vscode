@@ -367,6 +367,46 @@ class ArtifactsTests(unittest.TestCase):
             target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
         self.assertFalse(target.path.exists())
 
+    def test_captured_root_protects_only_its_input_names_after_a_move(self):
+        root = self.root / "second"
+        root.mkdir()
+        info = root.stat()
+        snapshot = {"folder": str(root), "root": str(root), "source": str(root / "src"),
+                    "manifest": str(root / "mognitio.toml"), "rootKey": f"{info.st_dev}:{info.st_ino}"}
+        moved = root.rename(self.root / "moved")
+        (moved / "src/nested").mkdir(parents=True)
+        for name in ("mognitio.toml", "src/nested/app"):
+            with self.subTest(name=name), self.assertRaisesRegex(a.ArtifactsError, "protected workspace"):
+                self.target(moved / name).protect(str(self.workspace), [snapshot], [str(self.workspace)])
+        self.target(moved / "app").protect(str(self.workspace), [snapshot], [str(self.workspace)])
+
+    def test_captured_manifest_identity_on_either_side_of_replacement(self):
+        root = self.root / "second"
+        root.mkdir()
+        snapshot = {"folder": str(root), "root": str(root), "source": str(root / "src"),
+                    "manifest": str(root / "mognitio.toml")}
+        first = self.target()
+        previous = self.publish(first)
+        first.close()
+        target = self.target(previous=previous)
+        published = self.publish(target)
+        self.assertNotEqual(previous["ino"], published["ino"])
+        target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+        for artifact in (previous, published):
+            snapshot["manifestKey"] = artifact["dev"] + ":" + artifact["ino"]
+            with self.subTest(artifact=artifact), self.assertRaisesRegex(a.ArtifactsError, "protected workspace"):
+                target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+        self.assertEqual(target.path.stat().st_ino, int(published["ino"]))
+
+    def test_malformed_captured_identities_are_rejected(self):
+        root = self.root / "second"
+        snapshot = {"folder": str(root), "root": str(root), "source": str(root / "src"),
+                    "manifest": str(root / "mognitio.toml")}
+        for key in ("rootKey", "sourceKey", "manifestKey"):
+            for value in (42, "1:2:3", "1:", "1:-2"):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(a.ArtifactsError, "identity"):
+                    self.target().protect(str(self.workspace), [dict(snapshot, **{key: value})], [str(self.workspace)])
+
     def test_captured_addition_preserves_lexical_protection(self):
         independent = self.root / "independent"
         (independent / "src").mkdir(parents=True)

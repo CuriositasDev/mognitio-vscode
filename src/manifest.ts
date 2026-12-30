@@ -19,6 +19,7 @@ export class ManifestDiagnostics<T> {
   private observed = false;
   private generation = 0;
   get revision(): number {return this.generation;}
+  get confirmedDisk(): string | undefined {return this.disk;}
   matches(disk: string | undefined): boolean {return disk !== undefined && disk === this.disk;}
   private cached?: {disk: string, value: T};
   private waiting = true;

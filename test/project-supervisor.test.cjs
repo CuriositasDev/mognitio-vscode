@@ -2250,3 +2250,278 @@ for(const phase of ['saveCheck','rename'])test('output parent observed as src be
  assert(!fs.existsSync(h.output));
  if(doc)assert(doc.isDirty);
 });
+
+for(const conflict of [true,false]){
+ test('another project manifest has the previous output identity, conflict='+conflict,async t=>{
+  const h=await commandFixture(t,'rename'),other=siblingProject(h,'independent');
+  h.addFolder(other);
+  await priorBuild(h);
+  const previous=fs.statSync(h.output,{bigint:true});
+  const file=path.join(other,manifestName),moved=conflict?h.output:path.join(h.f.directory,'temporary');
+  if(!conflict)fs.writeFileSync(moved,'unrelated');
+  let observed=false;
+  await h.pause('build',()=>{
+   fs.renameSync(file,file+'.original');
+   fs.renameSync(moved,file);
+   h.hooks.lstatSync=(name,...args)=>{
+    const st=fs.lstatSync(name,...args);
+    if(name===file&&st&&BigInt(st.dev)===previous.dev&&BigInt(st.ino)===previous.ino)observed=true;
+    return st;
+   };
+   try{h.commands.inspectWorkspace();}
+   finally{
+    h.hooks.lstatSync=undefined;
+    fs.renameSync(file,moved);
+    fs.renameSync(file+'.original',file);
+   }
+  });
+  assert.equal(observed,conflict);
+  assert.equal(fs.statSync(h.output,{bigint:true}).ino===previous.ino,conflict);
+ });
+}
+
+for(const mode of ['create','replace','other name','unchanged']){
+ test('output parent observed as a workspace root, '+mode,async t=>{
+  const h=await commandFixture(t,'rename'),other=siblingProject(h,'independent');
+  h.addFolder(other);
+  const parent=path.dirname(h.output);
+  h.output=path.join(parent,mode==='other name'?'app':manifestName);
+  h.hooks.input=()=>h.output;
+  if(mode!=='create')await priorBuild(h);
+  const before=fs.statSync(h.output,{throwIfNoEntry:false})?.ino;
+  const {dev,ino}=fs.statSync(parent,{bigint:true});
+  let observed=false;
+  await h.pause('build',()=>{
+   if(mode!=='unchanged'){
+    fs.renameSync(other,other+'.original');
+    fs.renameSync(parent,other);
+   }
+   try{
+    observed=h.commands.inspectWorkspace().observed.some(p=>p?.key===dev+':'+ino);
+   }finally{
+    if(mode!=='unchanged'){
+     fs.renameSync(other,parent);
+     fs.renameSync(other+'.original',other);
+    }
+   }
+  });
+  assert.equal(observed,mode!=='unchanged');
+  assert.equal(fs.statSync(h.output,{throwIfNoEntry:false})?.ino===before,
+   mode==='create'||mode==='replace');
+ });
+}
+
+for(const mode of ['create','replace','independent']){
+ test('protection update after rename before result, '+mode,async t=>{
+  const h=await commandFixture(t,'validate'),other=siblingProject(h,'independent');
+  fs.copyFileSync(path.join(h.f.root,manifestName),path.join(path.dirname(path.dirname(h.output)),manifestName));
+  if(mode!=='create')await priorBuild(h);
+  const before=fs.statSync(h.output,{throwIfNoEntry:false})?.ino;
+  const script=path.join(h.f.directory,'publication.py'),source=fs.readFileSync(script,'utf8');
+  const ready=path.join(h.f.directory,'renamed'),resume=path.join(h.f.directory,'continue');
+  assert(source.includes('os.fsync(self.parent_fd)'));
+  fs.writeFileSync(script,source.replace('os.fsync(self.parent_fd)',`import time
+            Path(${JSON.stringify(ready)}).touch()
+            until = time.monotonic() + 6
+            while not os.path.exists(${JSON.stringify(resume)}):
+                if time.monotonic() > until: raise RuntimeError('Gate timeout')
+                time.sleep(.005)
+            os.fsync(self.parent_fd)`));
+  const operation=h.commands.run('build');
+  try{
+   for(let i=0;i<500&&!fs.existsSync(ready);i++)await wait(10);
+   assert(fs.existsSync(ready));
+   assert.notEqual(before,fs.statSync(h.output).ino);
+   if(mode==='independent')h.addFolder(other);
+   else h.addFolder();
+   h.removeFolder(1);
+  }finally{
+   fs.writeFileSync(resume,'');
+   await operation;
+  }
+  assert.notEqual(before,fs.statSync(h.output).ino);
+  const state=[...h.commands.states.values()][0];
+  assert.equal(!!state?.history.previous(h.output),mode==='independent');
+  if(mode!=='independent')assert.match(h.messages.join('')+h.errors.join('')+h.confirmations.join(''),/protect|conflict/i);
+ });
+}
+
+// Selection precedes the first asynchronous open of the project directory.
+for(const mode of ['open','open out','open auto','open auto build','enumerate auto','enumerate out','unchanged']){
+ test('draft ownership while opening the selected root, '+mode,async t=>{
+  const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+  const other=siblingProject(h,'independent'),out=mode.endsWith('out');
+  h.addFolder(other);
+  fs.writeFileSync(path.join(other,sourceName),'original B');
+  fs.symlinkSync(out?h.f.root:other,alias);
+  const doc=h.edit(sourceName,out?'A draft':'B draft',path.join(alias,sourceName));
+  let moved=false;
+  const move=()=>{
+   if(moved)return;
+   assert.equal([...h.commands.active.values()][0].project.root,h.f.root);
+   assert.equal(fs.realpathSync(doc.uri.fsPath),path.join(out?h.f.root:other,sourceName));
+   moved=true;
+   retarget(alias,out?other:h.f.root);
+  };
+  h.hooks.open=async(name,...args)=>{
+   const handle=await fs.promises.open(name,...args);
+   if(name===h.f.root&&mode.startsWith('open'))move();
+   return handle;
+  };
+  if(mode.startsWith('enumerate'))h.hooks.enumerate=move;
+  h.hooks.prompt=async(title,action)=>{
+   if(title.startsWith('Confirm ')&&mode.includes('auto')){await doc.save();h.notify(sourceName);}
+   if(!title.startsWith('Project inputs changed'))return action;
+  };
+  const build=mode.endsWith('build');
+  await h.commands.run(build?'build':'test');
+  assert.equal(moved,mode!=='unchanged');
+  assert.equal(fs.existsSync(build?h.output:path.join(h.f.root,'started')),!moved);
+  if(!mode.includes('auto'))assert(doc.isDirty);
+ });
+}
+
+for(const mode of ['test','run','build','watcher first','watcher late','existing','existing late','no watcher','command prompt']){
+ test('Auto Save on initial enumeration, '+mode,async t=>{
+  const h=await commandFixture(t,'validate'),op=['build','run'].includes(mode)?mode:'test';
+  if(op==='build'){await priorBuild(h);h.confirmations.length=0;}
+  const before=op==='build'&&fs.statSync(h.output).ino;
+  const doc=h.edit(sourceName,'restored input');
+  const existing=mode.startsWith('existing');
+  if(!existing)fs.unlinkSync(doc.uri.fsPath);
+  let done=false;
+  const save=async()=>{
+   if(done)return;
+   done=true;
+   const review=[...h.commands.states.values()][0].review;
+   if(mode==='watcher first'){
+    fs.writeFileSync(doc.uri.fsPath,doc.getText());
+    doc.isDirty=false;
+    h.notify(sourceName);
+    h.hooks.saved(doc);
+   }else{
+    await doc.save();
+    if(mode.endsWith('late'))await review.settled();
+    if(mode!=='no watcher')h.notify(sourceName);
+   }
+   await review.settled();
+  };
+  if(mode!=='command prompt')h.hooks.enumerate=save;
+  h.hooks.prompt=async(title,action)=>{
+   if(mode==='command prompt'&&title.startsWith('Confirm '))await save();
+   if(!title.startsWith('Project inputs changed'))return action;
+  };
+  await h.commands.run(op);
+  assert(done);
+  const started=op==='build'?before!==fs.statSync(h.output).ino:fs.existsSync(path.join(h.f.root,'started'));
+  assert.equal(started,existing);
+  assert.equal(h.confirmations.some(m=>m.startsWith('Project inputs changed')),!existing);
+ });
+}
+
+for(const mode of ['three','four','eight','four together','first still dirty']){
+ test('Auto Save between final validations, '+mode,async t=>{
+  const h=await commandFixture(t,'validate');
+  const docs=[h.edit(sourceName,'changed')];
+  const total=mode==='three'?3:mode==='first still dirty'?5:mode==='eight'?8:4;
+  while(docs.length<total){
+   const file='src/doc'+docs.length+'.mgn';
+   fs.writeFileSync(path.join(h.f.root,file),'old');
+   docs.push(h.edit(file,'new'+docs.length));
+  }
+  let count=0,i=docs.length;
+  h.hooks.prompt=(title,action)=>{
+   if(title==='Save the selected project inputs?'){
+    // Auto Save the last remaining approved document during the final
+    // validation for the first. No edit or unapproved write is involved.
+    h.hooks.read=async()=>{
+     if(++count%2!==0)return;
+     while(i>(mode==='first still dirty'?1:0)){
+      const doc=docs[--i];
+      await doc.save();
+      h.notify(path.relative(h.f.root,doc.uri.fsPath));
+      if(mode!=='four together')break;
+     }
+    };
+   }
+   if(!title.startsWith('Project inputs changed'))return action;
+  };
+  await h.commands.run('test');
+  assert.equal(i,mode==='first still dirty'?1:0);
+  assert.deepEqual(h.errors,[]);
+  assert.equal(fs.readFileSync(path.join(h.f.root,'started'),'utf8'),'changed');
+  assert(!docs.some(doc=>doc.isDirty));
+ });
+}
+
+for(const incoming of [true,false])test('draft saved across an alias and restored during directory open, incoming='+incoming,async t=>{
+ const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+ const other=siblingProject(h,'independent');
+ const [first,second]=incoming?[other,h.f.root]:[h.f.root,other];
+ fs.symlinkSync(first,alias);
+ const doc=h.edit(sourceName,'draft',path.join(alias,sourceName));
+ h.hooks.open=async(name,...args)=>{
+  const handle=await fs.promises.open(name,...args);
+  if(name===h.f.root){
+   retarget(alias,second);
+   try{await doc.save();}finally{retarget(alias,first);}
+  }
+  return handle;
+ };
+ await h.commands.run('test');
+ assert(!doc.isDirty);
+ assert.match(h.errors.join(''),/save destination changed/i);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+for(const mode of ['src','manifest','independent'])test('workspace protection while retaining a published result, '+mode,async t=>{
+ const conflict=mode!=='independent';
+ const h=await commandFixture(t,'validate'),other=siblingProject(h,'independent');
+ if(mode==='manifest')h.addFolder(other);
+ const state=await priorBuild(h),previous=fs.statSync(h.output).ino;
+ h.confirmations.length=0;
+ h.messages.length=0;
+ const remember=state.history.remember.bind(state.history);
+ state.history.remember=async(...args)=>{
+  await remember(...args);
+  if(mode==='manifest'){
+   const file=path.join(other,manifestName);
+   fs.renameSync(file,file+'.original');
+   fs.renameSync(h.output,file);
+   try{h.commands.inspectWorkspace();}
+   finally{fs.renameSync(file,h.output);fs.renameSync(file+'.original',file);}
+  }else{
+   h.addFolder(conflict?undefined:other);
+   h.removeFolder(1);
+  }
+ };
+ await h.commands.run('build');
+ assert.deepEqual(h.errors,[]);
+ assert.notEqual(fs.statSync(h.output).ino,previous);
+ assert.equal(!!state.history.previous(h.output),!conflict);
+ assert(h.messages.join('').includes('Built '+h.output));
+ assert.match(h.messages.join(''),/finished/);
+ assert.equal(h.confirmations.some(text=>text.includes(h.output)&&/protected workspace/i.test(text)),conflict);
+});
+
+test('a single manifest stat during discovery revokes replacement even if the next lookup sees the original',async t=>{
+ const h=await commandFixture(t,'rename'),other=siblingProject(h,'independent');
+ h.addFolder(other);
+ await priorBuild(h);
+ const before=fs.statSync(h.output).ino,file=path.join(other,manifestName);
+ let observed=false;
+ await h.pause('build',()=>{
+  h.hooks.lstatSync=(name,...args)=>{
+   if(name!==file||observed)return fs.lstatSync(name,...args);
+   observed=true;
+   fs.renameSync(file,file+'.original');
+   fs.renameSync(h.output,file);
+   try{return fs.lstatSync(name,...args);}
+   finally{fs.renameSync(file,h.output);fs.renameSync(file+'.original',file);}
+  };
+  try{h.commands.inspectWorkspace();}finally{h.hooks.lstatSync=undefined;}
+ });
+ assert(observed);
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert.match(h.messages.join(''),/protected workspace/i);
+});

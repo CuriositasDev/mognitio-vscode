@@ -240,7 +240,11 @@ class Supervisor:
         if kind == 'protect':
             # Replace the complete set before resolving any old paths. A removed
             # folder may already have moved or become a dangling link.
-            if not self.finished:
+            # Updates queued during the final rename/fsync still matter.
+            # A published artifact is final, but its replacement eligibility
+            # and any conflict warning await these replies.
+            published = self.target is not None and self.target.published is not None
+            if not self.finished or published:
                 try:
                     folders = data['workspaceFolders']
                     added = data['added']
@@ -249,10 +253,14 @@ class Supervisor:
                     self.publication_folders = list(folders)
                     if self.target is not None:
                         self.target.protect(self.root, added, folders)
-                        self.protection_pending = True
+                        self.protection_pending = not published
                 except Exception as error:
+                    reason = 'The protected area changed or could not be verified: ' + str(error)
+                    if published:
+                        self.response(seq, {'warning': reason})
+                        return
                     self.cancelled = True
-                    self.cancel_reason = self.cancel_reason or 'The protected area changed or could not be verified: ' + str(error)
+                    self.cancel_reason = self.cancel_reason or reason
             self.response(seq, {})
             return
         if kind in ('launch', 'stage', 'publication', 'commit'):
