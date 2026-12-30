@@ -382,6 +382,30 @@ class ArtifactsTests(unittest.TestCase):
         with self.assertRaises(a.ArtifactsError):
             target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
 
+    def test_selected_source_snapshot_protects_moved_output_without_self_overlap(self):
+        parent = self.root / "build"
+        parent.mkdir()
+        target = self.target(parent / "app")
+        source = self.workspace / "src"
+        snapshot = {"folder": str(self.workspace), "root": str(self.workspace), "source": str(source),
+                    "manifest": str(self.workspace / "mognitio.toml"), "selected": True}
+        target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+        info = parent.stat()
+        snapshot["sourceKey"] = f"{info.st_dev}:{info.st_ino}"
+        with self.assertRaisesRegex(a.ArtifactsError, "protected workspace"):
+            target.protect(str(self.workspace), [snapshot], [str(self.workspace)])
+
+    def test_only_selected_folder_skips_its_own_source_comparison(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.workspace, target_is_directory=True)
+        snapshot = {"folder": str(alias), "root": str(self.workspace), "source": str(self.workspace / "src"),
+                    "manifest": str(self.workspace / "mognitio.toml"), "selected": False}
+        target = self.target()
+        with self.assertRaisesRegex(a.ArtifactsError, "overlaps"):
+            target.protect(str(self.workspace), [snapshot], [str(self.workspace), str(alias)])
+        with self.assertRaisesRegex(a.ArtifactsError, "selected project changed"):
+            target.protect(str(self.workspace), [dict(snapshot, selected=True, root=str(self.root))], [str(alias)])
+
     def test_captured_addition_preserves_source_overlap_check(self):
         nested = self.workspace / "src/nested"
         nested.mkdir()

@@ -69,11 +69,10 @@ export class ProjectCommands {
         const previous = task.protection!;
         const next = new Map<string,string>();
         const changed = areas.filter(area => {
-          if (area.folder === task.project.folder) return false;
           const identity = JSON.stringify(area);
           next.set(area.folder,identity);
           return previous.get(area.folder) !== identity;
-        });
+        }).map(area => ({...area,selected:area.folder === task.project.folder}));
         if (!changed.length && previous.size === next.size) continue;
         task.protection = next;
         void task.supervisor?.protect(changed,paths).catch(task.cancel);
@@ -243,7 +242,7 @@ export class ProjectCommands {
     const review = new InputReview(state);
     state.review = review;
     checkLocation(state);
-    for (const [name,doc] of documents(project)) review.track(name,doc);
+    documents(project,review);
     if (review.reset(await listInputs(root,state.manifestUnavailable))) state.revision++;
     const {history} = state;
     const verifyRoot = async () => {

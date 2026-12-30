@@ -130,7 +130,7 @@ export class ProjectSupervisor {
 
   endInput(): void {void this.request('eof', {}).catch(() => {});}
 
-  protect(added: ProtectedFolder[], workspaceFolders: string[]): Promise<void> {
+  protect(added: (ProtectedFolder & {selected: boolean})[], workspaceFolders: string[]): Promise<void> {
     return this.request('protect', {added,workspaceFolders});
   }
 

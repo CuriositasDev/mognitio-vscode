@@ -87,6 +87,12 @@ function inputName(root: string, file: string): string | undefined {
   if (file.endsWith('.mgn') && contains(path.join(root,'src'),file)) return path.relative(root,file);
 }
 
+// For draft membership only, look past a missing or non-directory parent.
+// Saving and launching still require a live, validated input.
+function unresolvedInput(error: unknown): boolean {
+  return missing(error) || (error as NodeJS.ErrnoException)?.code === 'ENOTDIR';
+}
+
 // Direct names also cover deleted inputs. Other editor URIs may name the
 // same input through a directory alias outside the workspace folder list.
 export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): string | undefined {
@@ -100,7 +106,7 @@ export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): s
     try {
       return inputName(p.root,path.join(realpathSync.native(ancestor),suffix));
     } catch (error) {
-      if (!missing(error)) return;
+      if (!unresolvedInput(error)) return;
     }
     const parent = path.dirname(ancestor);
     if (parent === ancestor) return;
@@ -109,7 +115,7 @@ export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): s
       ancestor = path.isAbsolute(target) ? target : parent + path.sep + target;
       links++;
     } catch (error) {
-      if (!missing(error)) return;
+      if (!unresolvedInput(error)) return;
       suffix = path.join(path.basename(ancestor),suffix);
       ancestor = parent;
     }
