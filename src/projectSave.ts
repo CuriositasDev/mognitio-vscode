@@ -16,6 +16,7 @@ function dirty(state: ProjectState) {
 }
 
 type Item = ReturnType<typeof dirty>[number];
+const maxSaveChecks = 4;
 
 // VS Code saves via the original URI, which may go through a workspace alias.
 // Do the final path checks in the same extension-host turn as the request.
@@ -45,7 +46,7 @@ async function accountSave(state: ProjectState, item: Item, expected: string): P
   try {text = item.doc.getText();} catch {return;}
   if (typeof text !== 'string') return;
   return state.review ? state.review.account(item.name,item.doc.uri.fsPath,text,expected) :
-    verifiedSave(item.doc.uri.fsPath,text,state.observeManifest);
+    verifiedSave(item.doc.uri.fsPath,text,state,item.name);
 }
 
 function unchanged(state: ProjectState, revision: number, items: Item[]): boolean {
@@ -70,7 +71,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       guard();
       const revision = state.revision;
       const items = dirty(state);
-      let stamps = await listInputs(root);
+      let stamps = await listInputs(root,state.manifestUnavailable);
       await state.review?.settled();
       guard();
       // Auto Save may have completed midway through enumeration. Collect
@@ -93,68 +94,54 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       guard();
       // Save notifications span the operation, but stamps belong to this approval only.
       const accounted = new Set<string>();
-      for (const item of items) {
-        let inputs: Awaited<ReturnType<typeof inspectInputs>>;
-        let valid: (() => boolean) | undefined;
-        for (;;) {
-          valid = item.doc.isDirty ? await validate(false) : undefined;
-          inputs = await inspectInputs(root);
+      const stillApproved = () => unchanged(state,revision,items) &&
+        items.every(i => !i.doc.isClosed && i.doc.version === i.version);
+      nextItem: for (const item of items) {
+        // Keep the last checks synchronous with the save. Retry metadata
+        // churn only a few times, even when unrelated writes never settle.
+        for (let attempt = 0; ; attempt++) {
+          guard();
+          if (attempt >= maxSaveChecks) throw new Error('Project files keep changing. Wait for writes to finish and retry.');
+          const valid = item.doc.isDirty ? await validate(false) : undefined;
+          const inputs = await inspectInputs(root,state.manifestUnavailable);
+          const current = inputs.stamps;
           await state.review?.settled();
           guard();
-          if (!valid || valid()) break;
-        }
-        const current = inputs.stamps;
-        if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version)) {
-          changed = true; continue confirm;
-        }
-        // Auto Save can finish for any approved document while a modal is open.
-        for (const approved of items) {
-          if (!approved.doc.isDirty && !accounted.has(approved.name) && current.has(approved.name)) {
-            const verified = await accountSave(state,approved,current.get(approved.name)!);
+          if (valid && !valid()) continue;
+          if (!stillApproved()) {changed = true; continue confirm;}
+          // The current or a later item may have been saved during either
+          // validation. Only a verified editor snapshot accounts for a write.
+          for (const approved of items) {
+            if (approved.doc.isDirty || accounted.has(approved.name)) continue;
+            const expected = current.get(approved.name);
+            const verified = expected && await accountSave(state,approved,expected);
             await state.review?.settled();
             guard();
-            if (!verified || verified !== current.get(approved.name) || !unchanged(state,revision,items) ||
-                approved.doc.isDirty || approved.doc.isClosed || approved.doc.version !== approved.version) {
+            if (!verified || verified !== expected || !stillApproved() || approved.doc.isDirty) {
               changed = true; continue confirm;
             }
             stamps.set(approved.name,verified);
             accounted.add(approved.name);
             saved.add(approved.name);
           }
-        }
-        if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version)) {
-          changed = true; continue confirm;
-        }
-        if ((state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {changed = true; continue confirm;}
-        if (!item.doc.isDirty) {saved.add(item.name); continue;}
-        guard();
-        if (!valid?.()) {changed = true; continue confirm;}
-        // Notification and save accounting can outlive the full validation.
-        // Recheck CLI and output conditions, then keep the remaining checks
-        // synchronous with the save request.
-        for (;;) {
-          valid = await validate(false);
+          if (!stillApproved() || (state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {
+            changed = true; continue confirm;
+          }
+          if (!item.doc.isDirty) continue nextItem;
+          if (!valid?.()) continue;
+          const grant = await validate(false);
           guard();
-          if (inputs.current()) break;
-          // An unrelated file can change a directory stamp. Re-enumerate
-          // asynchronously, then renew the grant only for identical inputs.
-          inputs = await inspectInputs(root);
+          if (!inputs.current() || items.some(i => !i.doc.isDirty && !accounted.has(i.name))) continue;
+          if (!stillApproved() || (state.review && !state.review.matches(current))) {changed = true; continue confirm;}
+          checkSaveTarget(state,item,stamps.get(item.name)!);
           guard();
-          if (!sameInputs(stamps,inputs.stamps)) {changed = true; continue confirm;}
+          if (grant()) break;
         }
-        if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version) ||
-            (state.review && !state.review.matches(inputs.stamps))) {
-          changed = true; continue confirm;
-        }
-        if (!item.doc.isDirty) {saved.add(item.name); continue;}
-        checkSaveTarget(state,item,stamps.get(item.name)!);
-        guard();
-        if (!valid()) {changed = true; continue confirm;}
         if (!await item.doc.save()) throw new Error('Save failed or was cancelled: ' + item.name);
         saved.add(item.name);
         accounted.add(item.name);
         guard();
-        const after = await listInputs(root);
+        const after = await listInputs(root,state.manifestUnavailable);
         await state.review?.settled();
         guard();
         if (!after.has(item.name)) throw new Error('The saved input disappeared: ' + item.name);
@@ -173,11 +160,11 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       await state.review?.settled();
       guard();
       if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
-      const latest = await listInputs(root);
+      const latest = await listInputs(root,state.manifestUnavailable);
       await state.review?.settled();
       guard();
       if (!sameInputs(stamps,latest)) {changed = true; continue;}
-      const inputs = await snapshot(root, latest, state.observeManifest);
+      const inputs = await snapshot(root,latest,state);
       guard();
       if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
       if (state.review?.changed) {changed = true; continue;}

@@ -168,6 +168,9 @@ export class Session {
     // Only retain the bounded text while a command or its candidates exist.
     // Reopening the path after hashing could miss an intervening entry.
     if (observe) observe(read.then(result => {
+      // The diagnostic cache deliberately skips oversized files. It saw
+      // neither a changed entry nor a read failure. Commands check them separately.
+      if (result?.skipped) return undefined;
       if (result?.text === undefined) throw new Error('The project manifest could not be observed.');
       return result.text;
     }));
@@ -178,7 +181,8 @@ export class Session {
       const file = await fs.open(path.join(folder, 'mognitio.toml'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await file.stat();
-        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return undefined;
+        if (!stat.isFile() || stat.nlink !== 1) return undefined;
+        if (stat.size > 4 * 1024 * 1024) return {skipped:true};
         const hash = createHash('sha256'), buffer = new Uint8Array(64 * 1024);
         const chunks: Buffer[] | undefined = capture ? [] : undefined;
         let total = 0;
@@ -186,7 +190,7 @@ export class Session {
           const {bytesRead} = await file.read(buffer, 0, buffer.length, null);
           if (!bytesRead) return {hash:hash.digest('hex'), text:chunks && Buffer.concat(chunks).toString('utf8')};
           total += bytesRead;
-          if (total > 4 * 1024 * 1024) return undefined;
+          if (total > 4 * 1024 * 1024) return {skipped:true};
           const chunk = buffer.subarray(0, bytesRead);
           hash.update(chunk);
           chunks?.push(Buffer.from(chunk));

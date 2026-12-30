@@ -461,7 +461,7 @@ class OutputTarget:
                 if not refresh or not refresh() or checked == self.folders:
                     raise
 
-    def _check_destination(self, folders):
+    def _check_destination(self, folders, captured=()):
         try:
             resolved = self.path.parent.resolve(strict=True)
             if (resolved != self.parent_real or _id(resolved.stat()) != self.parent or
@@ -477,6 +477,13 @@ class OutputTarget:
                 for protected in (source, root / "mognitio.toml"):
                     if _inside(self.path, protected) or _inside(output_real, _workspace_path(folder, protected)):
                         raise _workspace_failure(folder, "Output is inside a protected workspace input area")
+            for snapshot in captured:
+                folder, root, source, manifest, source_key = snapshot
+                protected = (folder / "src", folder / "mognitio.toml",
+                             root / "src", root / "mognitio.toml", source, manifest)
+                if (source_key in ancestors or any(
+                        _inside(output, area) for output in (self.path, output_real) for area in protected)):
+                    raise _workspace_failure(str(folder), "Output is inside a protected workspace input area")
             existing = self._existing()
             if self.previous is None:
                 if existing is not None:
@@ -498,14 +505,30 @@ class OutputTarget:
         self.folders = list(folders)
         if not added:
             return
-        # Check every addition, even if a later frame removes it. Other
-        # members may already have been removed by a queued update.
+        # Additions outlive removal from the live set. Consume host-captured
+        # paths and identities without resolving an alias that may have changed.
+        captured = []
+        for snapshot in added:
+            if not isinstance(snapshot, dict):
+                raise ArtifactsError("Invalid captured workspace folder")
+            try:
+                folder, root, source, manifest = (
+                    _absolute(snapshot[key]) for key in ("folder", "root", "source", "manifest"))
+                key = snapshot.get("sourceKey")
+                if key is not None and (not isinstance(key, str) or not re.fullmatch(r"[0-9]+:[0-9]+", key)):
+                    raise ArtifactsError("Invalid captured workspace source identity")
+                source_key = tuple(map(int, key.split(":"))) if key is not None else None
+            except (KeyError, TypeError) as error:
+                raise ArtifactsError("Invalid captured workspace folder") from error
+            captured.append((folder, root, source, manifest, source_key))
         selected = _resolved(Path(project) / "src")
-        for folder in added:
-            source = _resolved(_absolute(folder) / "src")
-            if _inside(selected, source) or _inside(source, selected):
+        selected_key = _id_key(selected.stat()) if selected.exists() else None
+        for folder, root, source, _manifest, source_key in captured:
+            if (source_key is not None and source_key == selected_key or any(
+                    _inside(selected, area) or _inside(area, selected)
+                    for area in (folder / "src", root / "src", source))):
                 raise ArtifactsError(f"Source root {selected} overlaps {source} in workspace folder {folder}")
-        self._check_destination(added)
+        self._check_destination([], captured)
 
     def stage(self, generated_path, workspace_folders=None, may_stage=None):
         if workspace_folders is not None:

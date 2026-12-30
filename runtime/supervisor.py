@@ -16,12 +16,17 @@ import tempfile
 import time
 import tomllib
 from collections import deque
+from contextlib import contextmanager
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from artifacts import Toolchain, OutputTarget
 
 MAX_FRAME = 32 * 1024 * 1024
 CAPTURE = 1024 * 1024
+
+
+class ManifestUnavailable(ValueError):
+    pass
 
 
 def runtime_directory():
@@ -311,13 +316,28 @@ class Supervisor:
             self.send({'type': 'invalidated', 'reason': 'root'})
             raise
 
+    @contextmanager
+    def open_input(self, name):
+        # Both entry validation and the subsequent byte comparison can be
+        # the only witness to a missing manifest. Report it before any retry.
+        try:
+            filename = os.path.join(self.root, name)
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                    raise OSError('Unsafe project input.')
+                yield stream, before
+        except OSError as error:
+            if name != 'mognitio.toml':
+                raise
+            self.send({'type': 'invalidated', 'reason': 'manifest'})
+            raise ManifestUnavailable('The project manifest became unavailable. Select the project again.') from error
+
     def check_entry(self, expected):
         if expected is None:
             return
-        fd = os.open(os.path.join(self.root, 'mognitio.toml'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError('Unsafe project manifest.')
+        with self.open_input('mognitio.toml') as (stream, _):
             self.compare_entry(stream.read(), expected)
 
     def compare_entry(self, raw, expected):
@@ -523,18 +543,14 @@ class Supervisor:
             if os.path.isabs(name) or '..' in name.split('/'):
                 raise ValueError('Invalid input snapshot path.')
             filename = os.path.join(self.root, name)
-            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, 'rb') as stream:
-                before = os.fstat(stream.fileno())
-                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                    raise ValueError('Unsafe project input.')
+            with self.open_input(name) as (stream, before):
                 content = stream.read()
                 # This read can see a different entry than the earlier check.
                 if name == 'mognitio.toml' and self.expected_entry and content != raw:
                     self.compare_entry(content, self.expected_entry)
                 after = os.fstat(stream.fileno())
+                current = os.lstat(filename)
             stamp = lambda item: (item.st_dev,item.st_ino,item.st_mode,item.st_nlink,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
-            current = os.lstat(filename)
             if stamp(before) != stamp(after) or stamp(after) != stamp(current) or content != raw:
                 raise ValueError('The project inputs changed.')
 
@@ -605,6 +621,8 @@ class Supervisor:
         input_error = None
         try:
             self.check_inputs(inputs)
+        except ManifestUnavailable:
+            raise
         except (ValueError, OSError) as error:
             input_error = error
         generated = os.path.join(self.toolchain.private_directory, 'build-output')
@@ -622,6 +640,8 @@ class Supervisor:
         outcome = self.run_child(argv, self.root, command)
         rc = outcome['exitCode']
         result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}
+        if self.cancelled and self.cancel_reason:
+            result['error'] = self.cancel_reason
         if rc is not None:
             if rc < 0:
                 result['signal'] = signal.Signals(-rc).name

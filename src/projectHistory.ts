@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import {createHash} from 'node:crypto';
 import {constants, promises as fs, lstatSync} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {entryOf, inputBytes, keyOf, manifest, type ManifestObserver, Project, relativeInput, sameInputs, stamp, type Entry} from './projectContext';
+import {entryOf, inputBytes, keyOf, manifest, type ManifestObserver, type ManifestTracking, Project, relativeInput, sameInputs, stamp, type Entry} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
 function close(fd: FileHandle): void {void fd.close().catch(() => {});}
@@ -25,6 +25,7 @@ export function documents(project: Project): Map<string, vscode.TextDocument> {
 export class Candidates {
   generation = 0;
   private last?: string;
+  private diskObserved = false;
   private lastDisk?: string;
   entry?: Entry;
   args: string[] = [];
@@ -38,7 +39,9 @@ export class Candidates {
     const key = entry && JSON.stringify(entry);
     // A repeated disk read is not a transition away from an unsaved entry.
     // Still account for a real intervening change before selecting the draft.
-    if (draft === undefined || (key && this.lastDisk !== undefined && key !== this.lastDisk)) this.select(entry);
+    // Even an incomplete initial file establishes a baseline.
+    if (draft === undefined || (key && this.diskObserved && key !== this.lastDisk)) this.select(entry);
+    this.diskObserved = true;
     if (key) this.lastDisk = key;
     if (draft !== undefined) this.observe(draft);
   }
@@ -81,21 +84,27 @@ export class Candidates {
 }
 
 /** Bind an editor snapshot to one stable, regular UTF-8 input, including UTF-8 BOM. */
-export async function verifiedSave(file: string, text: string, observe?: ManifestObserver): Promise<string | undefined> {
+export async function verifiedSave(file: string, text: string, tracking?: ManifestTracking, name = path.basename(file)): Promise<string | undefined> {
   if (typeof text !== 'string') return;
   try {
     const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const before = await fd.stat({bigint:true});
-      if (!before.isFile() || before.nlink !== 1n) return;
-      const bytes = await inputBytes(path.basename(file),fd.readFile(),observe);
+      if (!before.isFile() || before.nlink !== 1n) {
+        if (name === manifest) tracking?.manifestUnavailable();
+        return;
+      }
+      const bytes = await inputBytes(name,fd.readFile(),tracking?.observeManifest);
       const after = await fd.stat({bigint:true}), current = await fs.lstat(file,{bigint:true});
       if (!current.isFile() || current.nlink !== 1n || stamp(before) !== stamp(after) || stamp(before) !== stamp(current)) return;
       const decoded = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
       if (decoded !== text) return;
       return stamp(current);
     } finally {await fd.close();}
-  } catch {return undefined;}
+  } catch (error) {
+    if (name === manifest && (error as NodeJS.ErrnoException)?.code) tracking?.manifestUnavailable();
+    return undefined;
+  }
 }
 
 // Keep disk evidence from project selection through the launch decision.
@@ -109,7 +118,7 @@ export class InputReview {
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
 
-  constructor(private readonly observeManifest?: ManifestObserver) {}
+  constructor(private readonly tracking?: ManifestTracking) {}
 
   private identity(file: string): string | undefined {
     try {return stamp(lstatSync(file,{bigint:true}));} catch {return undefined;}
@@ -126,7 +135,7 @@ export class InputReview {
       return Promise.resolve(undefined);
     }
     const generation = this.generation;
-    const operation = verifiedSave(file,text,this.observeManifest).then(value => {
+    const operation = verifiedSave(file,text,this.tracking,name).then(value => {
       if (generation !== this.generation) return;
       if (!value) {this.multiple = true; return;}
       if (this.changes.get(name) === value) this.changes.delete(name);
@@ -163,7 +172,7 @@ export class InputReview {
   }
 }
 
-export class ProjectState implements vscode.Disposable {
+export class ProjectState implements vscode.Disposable, ManifestTracking {
   readonly history = new Candidates();
   readonly subscriptions: vscode.Disposable[] = [];
   private timeline = Promise.resolve();
@@ -233,6 +242,8 @@ export class ProjectState implements vscode.Disposable {
       watcher.onDidCreate(u => event(u,false)), watcher.onDidDelete(u => event(u,true)));
   }
 
+  readonly manifestUnavailable = () => this.forgetEntry();
+
   forgetEntry(): void {
     if (this.disposed) return;
     this.history.forget();
@@ -240,7 +251,7 @@ export class ProjectState implements vscode.Disposable {
     this.executing?.manifestChanged?.(undefined);
   }
 
-  private enqueue(observation: string | Promise<string>, draft?: string): void {
+  private enqueue(observation: string | Promise<string | undefined>, draft?: string): void {
     // Hold outstanding grants from receipt until every earlier observation
     // has been interpreted, including an entry change followed by a reversal.
     if (++this.pending === 1) this.executing?.observing?.(true);
@@ -248,7 +259,7 @@ export class ProjectState implements vscode.Disposable {
       const generation = this.history.generation;
       try {
         const text = await observation;
-        if (this.disposed) return;
+        if (this.disposed || text === undefined) return;
         if (typeof observation === 'string') this.history.observe(text);
         else this.history.observeDisk(text,draft);
       } catch {
