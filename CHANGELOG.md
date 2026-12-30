@@ -2,27 +2,16 @@
 
 ## 0.3.0 (unreleased)
 
-- Test, run and build a trusted project from the Command Palette with a separately configured Mognitio CLI.
-- Review unsaved inputs, pass literal arguments, stop a running operation and confirm output replacement.
-- Navigate from verified compiler locations and messages in the result terminal to the exact source range.
+- Use Test, Run and Build from the Command Palette in a trusted project. Select the CLI separately from the language server, pass literal arguments and stop an operation during setup or execution.
+- Review unsaved inputs before running a command. Recognize Auto Save, keep missing drafts visible and reject ambiguous or redirected saves, including edits opened through directory aliases.
+- Reuse file checks between consecutive saves. Verify the CLI, destination and current inputs before each save request. Ask again after edits, even across retries, and stop if the source tree keeps changing.
+- Clear argument and replacement history when the project root or entry changes. Invalidate affected operations and links if the manifest becomes unsafe or source folders overlap, even with no editor open.
+- Keep the unsaved entry selected during diagnostic checks. Preserve approvals and independent builds across unrelated workspace changes.
+- Confirm output replacement for each Build. Remember conflicts with workspace inputs through publication, including temporary moves. Report a late conflict and exclude the published file from future replacement.
+- Distinguish confirmed publication from an unknown build result if the command supervisor disconnects.
+- Navigate from verified compiler messages in the result terminal to the exact source range. Recheck paths and file identities when following a link.
+- Discard stale manifest diagnostics when a save overtakes a report. Continue to support diagnostics for hard-linked manifests while refusing them as command inputs.
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
-- Protect the approved output from confirmation through build completion. Keep input changes detected by the supervisor across launch retries.
-- Revoke command approvals for unsafe manifests while preserving editor diagnostics for regular files with extra hard links.
-- Keep missing or redirected drafts in the unsaved list, recheck editor aliases before navigating and recognize Auto Save during another save.
-- Revoke approvals when a manifest disappears during a read or a different entry follows an incomplete manifest. Keep diagnostic size limits separate from command approval.
-- Include project files opened through alternate directory paths. Refuse ambiguous saves and recheck the path before writing.
-- Remember the protected paths seen when a workspace folder was added, even if its alias later moves.
-- Recognize Auto Save during final validation and preserve input approval across unrelated workspace changes. Stop with a retry message if the source tree keeps changing.
-- Stop an approved build if a compiler link detects manifest deletion or a temporary workspace change introduces overlapping sources, even with no editor open.
-- Keep an unsaved project entry selected across repeated diagnostic checks. Ignore unrelated manifest changes and recheck protection after folder removal.
-- Recheck project and source folder aliases and the full input list before saving. Ask again after external edits and remove auto-saved files from the unsaved list.
-- Clear previous arguments and replacement candidates when a project root or entry changes, including changes observed by compiler links or the command supervisor.
-- Invalidate approvals and compiler links when a project changes roots, loses its manifest or overlaps another source tree, even if you cancel the picker.
-- Account for manifest changes seen during saves, diagnostic checks and input verification, even when the previous entry is restored.
-- Verify saved text before accepting a delayed Auto Save notification. Recheck the CLI and output destination before requesting the next save.
-- Wait for pending manifest checks before publishing a build. Validate the newly selected output path, report conflicting source folders and keep independent builds running across successive folder removals.
-- Recheck compiler links during navigation and reject a replaced source file even when its contents match.
-- Keep cancellation responsive during CLI selection and startup. Distinguish confirmed publication from an unknown build result if the supervisor disconnects.
 - Update minimatch to 11.0.31 in the bundled language client and VSIX packaging tools. Preserve the license notices for its bundled dependencies.
 
 ## 0.2.2

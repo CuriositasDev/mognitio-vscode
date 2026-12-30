@@ -161,12 +161,11 @@ def _read_file(path):
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode):
             raise ArtifactsError("Expected a regular file")
-        chunks = []
-        while chunk := os.read(fd, 1024 * 1024):
-            chunks.append(chunk)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read()
         if _stamp(before) != _stamp(os.fstat(fd)) or _stamp(before) != _stamp(os.lstat(path)):
             raise ArtifactsError("File changed while being read")
-        return b"".join(chunks), before
+        return data, before
     finally:
         os.close(fd)
 

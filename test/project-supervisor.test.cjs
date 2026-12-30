@@ -1215,14 +1215,14 @@ for(const change of ['remove','unrelated','approve again']){
  });
 }
 
-async function emptyDiagnostics(h,doc){
+async function emptyDiagnostics(h,doc,folder=h.workspace.workspaceFolders[0]){
  const source=buildSync({entryPoints:['src/session.ts'],bundle:true,platform:'node',format:'cjs',
   external:['vscode','vscode-languageclient/node'],write:false}).outputFiles[0].text;
  const mod=new Module(__filename);
  mod.require=id=>id==='vscode'?{workspace:h.workspace}:id==='vscode-languageclient/node'?{LanguageClient:class{}}:require(id);
  mod._compile(source,__filename);
- const session=new mod.exports.Session('fixture',h.workspace.workspaceFolders[0],[],{},undefined,
-  folder=>h.commands.manifestFor(folder));
+ const session=new mod.exports.Session('fixture',folder,[],{},undefined,
+  name=>h.commands.manifestFor(name),h.commands.observeInput);
  await session.publishManifest(doc.uri,()=>true,async()=>[]);
 }
 for(const mode of ['none','empty diagnostics','external change','edit restored']){
@@ -2525,3 +2525,178 @@ test('a single manifest stat during discovery revokes replacement even if the ne
  assert.equal(fs.statSync(h.output).ino,before);
  assert.match(h.messages.join(''),/protected workspace/i);
 });
+
+for (const phase of ['prompt','standard','source','root','unchanged']) {
+ test('save ownership through the selected workspace alias during '+phase,async t=>{
+  const h=await commandFixture(t,'validate'),other=siblingProject(h,'foreign');
+  const alias=h.alias(),doc=h.edit(sourceName,'edited',path.join(alias,sourceName));
+  const original=doc.save.bind(doc);
+  const save=async()=>{
+   const source=path.join(h.f.root,'src');
+   if(phase==='source'){
+    fs.renameSync(source,source+'.kept');
+    fs.symlinkSync(path.join(other,'src'),source);
+   }else if(phase==='root'){
+    fs.renameSync(h.f.root,h.f.root+'.kept');
+    fs.renameSync(other,h.f.root);
+   }else if(phase!=='unchanged')retarget(alias,other);
+   try{
+    await original();
+    await [...h.commands.states.values()][0]?.review.settled();
+   }finally{
+    if(phase==='source'){
+     fs.unlinkSync(source);
+     fs.renameSync(source+'.kept',source);
+    }else if(phase==='root'){
+     fs.renameSync(h.f.root,other);
+     fs.renameSync(h.f.root+'.kept',h.f.root);
+    }else if(phase!=='unchanged')retarget(alias,h.f.root);
+   }
+   return true;
+  };
+  if(phase==='standard')doc.save=save;
+  h.hooks.prompt=async(title,action)=>{
+   if(phase!=='standard'&&title==='Confirm Test Project')await save();
+   return action;
+  };
+  await h.commands.run('test');
+  const started=path.join(h.f.root,'started');
+  assert(!doc.isDirty);
+  if(phase==='unchanged'){
+   assert.equal(fs.readFileSync(started,'utf8'),'edited');
+   assert.deepEqual(h.errors,[]);
+   return;
+  }
+  assert.equal(fs.readFileSync(path.join(other,sourceName),'utf8'),'edited');
+  assert.equal(fs.readFileSync(path.join(h.f.root,sourceName),'utf8'),'source snapshot\n');
+  assert(!fs.existsSync(started),'the selected project must not run with the old input');
+  assert.match(h.errors.join(''),/destination changed|project changed/i);
+  assert.doesNotMatch(h.errors.concat(h.details).join(''),/Saved: .*demo\.mgn/);
+ });
+}
+
+for(const phase of ['saveCheck','build','rename'])for(const conflict of [true,false]){
+ test('source identity observed during '+phase+', conflict='+conflict,async t=>{
+  const h=await commandFixture(t,phase),state=await priorBuild(h);
+  const previous=fs.statSync(h.output).ino;
+  const draft=phase==='saveCheck'?h.edit(sourceName,'draft'):undefined;
+  const name='src/transient.mgn',file=path.join(h.f.root,name);
+  const moved=conflict?h.output:path.join(h.f.directory,'unrelated');
+  if(!conflict)fs.writeFileSync(moved,'unrelated');
+  await h.pause('build',async()=>{
+   fs.renameSync(moved,file);
+   try{h.notify(name);await wait(10);}
+   finally{fs.renameSync(file,moved);}
+  },conflict?/protected|conflict/i:undefined);
+  assert.equal(fs.statSync(h.output).ino===previous,conflict);
+  if(draft)assert.equal(draft.isDirty,conflict);
+  if(!conflict)assert(state.history.previous(h.output));
+ });
+}
+
+for(const mode of ['single observer','other folder','outside','after publication','scan','diagnostics']){
+ test('shared output protection from '+mode,async t=>{
+  const h=await commandFixture(t,'rename'),other=siblingProject(h,'additional');
+  if(mode==='other folder'||mode==='diagnostics')h.addFolder(other);
+  const state=await priorBuild(h),previous=fs.statSync(h.output).ino;
+  const file=mode==='other folder'?path.join(other,'src/note.txt'):
+   path.join(h.f.root,mode==='outside'?'transient.mgn':'src/transient.mgn');
+  const move=fn=>{
+   fs.renameSync(h.output,file);
+   try{return fn();}finally{fs.renameSync(file,h.output);}
+  };
+  const notify=()=>move(()=>h.notify(path.relative(h.f.root,file)));
+  if(mode==='after publication'){
+   const remember=state.history.remember.bind(state.history);
+   state.history.remember=async(...args)=>{await remember(...args);notify();};
+   await h.commands.run('build');
+   assert.deepEqual(h.errors,[]);
+   assert.match(h.messages.join(''),/finished/);
+   assert.match(h.confirmations.join(''),/not be offered for replacement/);
+   assert(!state.history.previous(h.output));
+  }else if(mode==='diagnostics'){
+   // Only the language session in an unselected folder sees this file.
+   await h.pause('build',async()=>{
+    const manifest=path.join(other,manifestName);
+    fs.renameSync(manifest,manifest+'.kept');
+    fs.renameSync(h.output,manifest);
+    try{await emptyDiagnostics(h,{uri:{scheme:'file',fsPath:manifest}},h.workspace.workspaceFolders[1]);}
+    finally{fs.renameSync(manifest,h.output);fs.renameSync(manifest+'.kept',manifest);}
+   },/protected/);
+  }else if(mode==='scan'){
+   // Deliver only the enumeration result, with the filesystem already restored.
+   const source=path.join(h.f.root,sourceName);
+   let seen=false;
+   h.hooks.prompt=(title,action)=>{
+    if(title.startsWith('Confirm '))h.hooks.lstat=async(name,...args)=>{
+     if(name!==source||seen)return fs.promises.lstat(name,...args);
+     seen=true;
+     return move(()=>fs.statSync(file,...args));
+    };
+    return action;
+   };
+   await h.commands.run('build');
+   assert(seen);
+   assert.match(h.errors.join(''),/protected/);
+  }else{
+   await h.pause('build',()=>{
+    if(mode!=='single observer')return notify();
+    // Restore immediately after the first observer takes its sample.
+    let captured=false;
+    h.hooks.lstatSync=(name,...args)=>{
+     const value=fs.lstatSync(name,...args);
+     if(name===file&&!captured){captured=true;fs.renameSync(file,h.output);}
+     return value;
+    };
+    fs.renameSync(h.output,file);
+    h.notify(path.relative(h.f.root,file));
+    assert(captured);
+   },mode==='outside'?undefined:/protected/);
+  }
+  assert.equal(fs.statSync(h.output).ino===previous,!['outside','after publication'].includes(mode));
+ });
+}
+
+for(const change of ['none','edit','add']){
+ test('reuse a checked scan between saves, '+change,async t=>{
+  const h=await commandFixture(t,'validate'),docs=[];
+  const marker=path.join(h.f.root,'started');
+  for(const name of [sourceName,'src/second.mgn','src/third.mgn']){
+   fs.writeFileSync(path.join(h.f.root,name),'before');
+   docs.push(h.edit(name,'after'));
+  }
+  let scans=0,checks=0;
+  const grants=[];
+  h.hooks.prompt=(title,action)=>{
+   if(title.startsWith('Project inputs changed'))return;
+   if(title.startsWith('Save the selected')){
+    const {supervisor}=Array.from(h.commands.active.values())[0];
+    const validate=supervisor.validate.bind(supervisor);
+    h.hooks.enumerate=()=>scans++;
+    supervisor.validate=async options=>{
+     const reply=await validate(options);
+     checks++;
+     if(checks===3&&change!=='none')fs.writeFileSync(path.join(h.f.root,change==='edit'?sourceName:'src/new.mgn'),'external');
+     return reply;
+    };
+   }
+   return action;
+  };
+  for(const doc of docs){
+   const save=doc.save.bind(doc);
+   doc.save=()=>{grants.push(checks);return save();};
+  }
+  await h.commands.run('test');
+  assert.equal(fs.existsSync(marker),change==='none');
+  if(change==='none'){
+   assert.deepEqual(h.errors,[]);
+   assert.deepEqual(grants,[2,3,4]);
+   assert.equal(checks,5);
+   assert.equal(scans,6);
+  }else{
+   assert.deepEqual(grants,[2]);
+   assert(h.confirmations.some(t=>t.startsWith('Project inputs changed')));
+   assert(docs[1].isDirty&&docs[2].isDirty);
+  }
+ });
+}

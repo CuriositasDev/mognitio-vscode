@@ -685,3 +685,48 @@ for (const anchor of ['no prior', 'restored']) {
     });
   }
 }
+
+for (const timing of ['before open resolves', 'before first stat']) {
+  for (const mode of ['first overwrite', 'cached overwrite', 'rewrite', 'touch', 'unchanged', 'earlier silent change', 'earlier silent reversal']) {
+    test('receipt freshness ' + timing + ': ' + mode, async t => {
+      let armed = false;
+      const observations = [];
+      const f = await fixture(t,() => contents => {
+        observations.push(Promise.resolve(contents));
+      },async (manifest,file) => {
+        if (!armed) return;
+        armed = false;
+        const change = () => {
+          if (mode.endsWith('overwrite')) fs.writeFileSync(manifest,'invalid B');
+          if (mode === 'rewrite' || mode === 'earlier silent reversal') fs.writeFileSync(manifest,'invalid A');
+          if (mode === 'touch') fs.utimesSync(manifest,1700000000,1700000000);
+        };
+        if (timing === 'before open resolves') change();
+        else {
+          const stat = file.stat.bind(file);
+          file.stat = (...args) => {
+            file.stat = stat;
+            change();
+            return stat(...args);
+          };
+        }
+      });
+      if (!['first overwrite','unchanged'].includes(mode)) await f.publish([{message:'prior A'}]);
+      if (mode.startsWith('earlier silent')) await f.save('invalid B');
+      observations.length = 0;
+      armed = true;
+      const diagnostics = [{message:'receipt result'}];
+      await f.publish(diagnostics);
+      assert(!armed);
+      const accepted = !mode.endsWith('overwrite') && mode !== 'earlier silent reversal';
+      assert.deepEqual(f.shown.at(-1),accepted ? diagnostics : []);
+      assert.equal(f.session.cache.has(f.manifestUri.toString()),accepted);
+      // Rejected diagnostics must still expose the exact read to command tracking.
+      assert.equal((await Promise.all(observations))[0],
+        mode.endsWith('overwrite') || mode === 'earlier silent change' ? 'invalid B' : 'invalid A');
+      const fresh = [{message:'fresh result'}];
+      await f.publish(fresh);
+      assert.deepEqual(f.shown.at(-1),fresh);
+    });
+  }
+}

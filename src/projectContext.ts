@@ -7,7 +7,13 @@ import {conflicts, contains} from './policy';
 export const manifest = 'mognitio.toml';
 // A skipped diagnostic read resolves without text. A failed read rejects.
 export type ManifestObserver = (text: string | Promise<string | undefined>) => void;
-export interface ManifestTracking {
+// A single set of observations for saved inputs, scans and diagnostics.
+// Report the identity even if the input later fails validation or moves.
+export interface InputTracking {
+  observeInput?: (key: string) => void;
+  manifestUnavailable?: () => void;
+}
+export interface ManifestTracking extends InputTracking {
   observeManifest: ManifestObserver;
   manifestUnavailable: () => void;
 }
@@ -15,23 +21,24 @@ export interface ManifestTracking {
 // All byte reads for commands and links have the same file requirements.
 // An unusable manifest breaks continuity even if a later scan sees it restored.
 // A stamp mismatch on an otherwise regular file only invalidates this read.
-export function inputStamp(st: BigIntStats): string {
+export function inputStamp(st: BigIntStats, tracking?: InputTracking): string {
+  tracking?.observeInput?.(keyOf(st));
   if (!st.isFile() || st.nlink !== 1n) throw new Error('Unsafe project input. Use regular files without links.');
   return stamp(st);
 }
 export async function readInputFile(file: string, name: string, tracking?: Partial<ManifestTracking>, expected?: string) {
   try {
-    const initial = inputStamp(await fs.lstat(file,{bigint:true}));
+    const initial = inputStamp(await fs.lstat(file,{bigint:true}),tracking);
     if (expected !== undefined && initial !== expected) return;
     const fd = await fs.open(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (inputStamp(await fd.stat({bigint:true})) !== initial) return;
+      if (inputStamp(await fd.stat({bigint:true}),tracking) !== initial) return;
       // Register before yielding, even if a subsequent check rejects the read.
       const read = fd.readFile();
       if (name === manifest) tracking?.observeManifest?.(read.then(bytes => bytes.toString('utf8')));
       const bytes = await read;
-      const after = inputStamp(await fd.stat({bigint:true}));
-      const current = inputStamp(await fs.lstat(file,{bigint:true}));
+      const after = inputStamp(await fd.stat({bigint:true}),tracking);
+      const current = inputStamp(await fs.lstat(file,{bigint:true}),tracking);
       if (initial === after && after === current) return {bytes,identity:initial};
     } finally {await fd.close();}
   } catch (error) {
@@ -93,8 +100,8 @@ function unresolvedInput(error: unknown): boolean {
   return missing(error) || (error as NodeJS.ErrnoException)?.code === 'ENOTDIR';
 }
 
-// Direct names also cover deleted inputs. Other editor URIs may name the
-// same input through a directory alias outside the workspace folder list.
+// Include deleted drafts and directory aliases when collecting candidates.
+// A save also requires a live binding to the selected project.
 export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): string | undefined {
   const direct = inputName(p.folder,file) ?? inputName(p.root,file);
   if (direct) return direct;
@@ -121,24 +128,34 @@ export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): s
     }
   }
 }
-export function currentInput(file: string, name: string, unavailable?: () => void): string | undefined {
-  try {return inputStamp(lstatSync(file,{bigint:true}));}
-  catch {
-    if (name === manifest) unavailable?.();
+export function sameRoot(project: Project): boolean {
+  try {
+    return realpathSync.native(project.folder) === project.root &&
+      keyOf(statSync(project.folder,{bigint:true})) === project.key;
+  } catch {return false;}
+}
+
+export function currentInput(file: string, name: string, tracking?: InputTracking): string | undefined {
+  try {
+    return inputStamp(lstatSync(file,{bigint:true}),tracking);
+  } catch {
+    if (name === manifest) tracking?.manifestUnavailable?.();
     return undefined;
   }
 }
 
-// Match the editor URI itself immediately before a save or navigation.
-// Directory aliases are allowed, but neither matching text nor a matching
-// relative name is sufficient if the alias has since moved.
-export function matchesInput(root: string, name: string, file: string, expected: string, unavailable?: () => void): boolean {
+// Save notifications, requests and navigation share the same live binding.
+// A lexical match alone also names a missing draft or a redirected alias.
+export function editorStamp(root: string, name: string, file: string, tracking?: InputTracking): string | undefined {
   try {
-    return currentInput(file,name,unavailable) === expected && realpathSync.native(file) === path.join(root,name);
-  } catch {
-    if (name === manifest) unavailable?.();
-    return false;
-  }
+    const actual = realpathSync.native(file);
+    if (actual === path.join(root,name)) return currentInput(file,name,tracking);
+  } catch { /* Missing inputs have no verified destination. */ }
+  if (name === manifest) tracking?.manifestUnavailable?.();
+}
+
+export function matchesInput(root: string, name: string, file: string, expected: string, tracking?: InputTracking): boolean {
+  return !!expected && editorStamp(root,name,file,tracking) === expected;
 }
 export function missing(e: unknown): boolean {return (e as NodeJS.ErrnoException)?.code === 'ENOENT';}
 
@@ -224,16 +241,17 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
   return {projects,problems,observed,current};
 }
 
-export async function listInputs(root: string, unavailable?: () => void): Promise<Map<string,string>> {
-  return (await inspectInputs(root,unavailable)).stamps;
+export async function listInputs(root: string, tracking?: InputTracking): Promise<Map<string,string>> {
+  return (await inspectInputs(root,tracking)).stamps;
 }
 
-export async function inspectInputs(root: string, unavailable?: () => void) {
+export async function inspectInputs(root: string, tracking?: InputTracking) {
   const stamps = new Map<string,string>();
   const directories = new Map<string,string | undefined>();
   const add = async (name: string) => {
     const file = path.join(root, name);
     const st = await fs.lstat(file, {bigint:true});
+    tracking?.observeInput?.(keyOf(st));
     if (!st.isFile() || st.nlink !== 1n || await fs.realpath(file) !== file) {
       throw new Error('Unsafe project input: ' + file + '. Use regular files without links.');
     }
@@ -252,7 +270,7 @@ export async function inspectInputs(root: string, unavailable?: () => void) {
       else if (entry.name.endsWith('.mgn')) await add(child);
     }
   };
-  try {await add(manifest);} catch (error) {unavailable?.(); throw error;}
+  try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
   await visit('src');
   // A file stamp covers edits and a directory stamp covers additions and
   // removals. Do no traversal or content reads in the final save turn.
@@ -262,7 +280,7 @@ export async function inspectInputs(root: string, unavailable?: () => void) {
       if ((st && stamp(st)) !== expected) return false;
     }
     for (const [name,expected] of stamps) {
-      const value = currentInput(path.join(root,name),name,unavailable);
+      const value = currentInput(path.join(root,name),name,tracking);
       if (value !== expected) {changed?.(name,value); return false;}
     }
     return true;
@@ -280,6 +298,6 @@ export async function snapshot(root: string, stamps: Map<string,string>, trackin
     if (!observed) throw new Error('Changed input: ' + name);
     files.set(name,observed.bytes);
   }
-  if (!sameInputs(stamps, await listInputs(root,tracking.manifestUnavailable))) throw new Error('Project inputs changed. Retry the command.');
+  if (!sameInputs(stamps, await listInputs(root,tracking))) throw new Error('Project inputs changed. Retry the command.');
   return {files, stamps};
 }

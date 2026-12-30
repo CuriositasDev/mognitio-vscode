@@ -1,0 +1,173 @@
+import * as vscode from 'vscode';
+import * as path from 'node:path';
+import {createHash} from 'node:crypto';
+import {currentInput, editorStamp, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
+
+export function documents(project: Project, review?: InputReview): Map<string, vscode.TextDocument> {
+  const result = new Map<string, vscode.TextDocument>();
+  for (const doc of vscode.workspace.textDocuments) {
+    if (doc.uri.scheme !== 'file') continue;
+    const name = relativeInput(project, doc.uri.fsPath);
+    review?.track(name,doc);
+    if (!name) continue;
+    if (result.has(name)) throw new Error('Close duplicate aliases for ' + name + ' and try again.');
+    result.set(name, doc);
+  }
+  return result;
+}
+
+/** Bind an editor snapshot to one stable, regular UTF-8 input, including UTF-8 BOM. */
+export async function verifiedSave(file: string, text: string, tracking?: ManifestTracking, name = path.basename(file), expected?: string): Promise<string | undefined> {
+  if (typeof text !== 'string') return;
+  try {
+    const observed = await readInputFile(file,name,tracking,expected);
+    if (observed && new TextDecoder('utf-8',{fatal:true}).decode(observed.bytes) === text) return observed.identity;
+  } catch { /* Missing, unsafe or undecodable inputs cannot verify an editor save. */ }
+}
+
+// Keep disk evidence from project selection through the launch decision.
+// Watcher and editor save events can arrive in either order. A save accounts
+// for one exact file stamp, never for a later write to the same path.
+export class InputReview {
+  private changes = new Map<string,string | undefined>();
+  private requiresReview = false;
+  private moved?: string;
+  private stamps?: Map<string,string>;
+  private initialDrafts = new Map<string,string | undefined>();
+  private pending = new Set<Promise<string | undefined>>();
+  private proofs = new Map<string,{file: string; text: string; value: string}>();
+  private generation = 0;
+
+  // An explicit undefined remembers a draft outside this project. An alias
+  // can move a draft in either direction, even as Auto Save makes it clean.
+  readonly drafts = new Map<vscode.TextDocument,string | undefined>();
+  readonly savedNames = new Set<string>();
+  constructor(private readonly tracking?: ManifestTracking & {project?: Project}) {}
+
+  // Capture the actual destination synchronously. The workspace alias may
+  // point back at the selected project by the time a byte read completes.
+  onSave(name: string, doc: vscode.TextDocument): boolean {
+    const file = doc.uri.fsPath;
+    const project = this.tracking?.project;
+    const identity = project && editorStamp(project.root,name,file,this.tracking);
+    if (!identity || this.moved) {
+      this.destinationChanged(name);
+      return false;
+    }
+    this.savedNames.add(name);
+    let text: string | undefined;
+    try {text = doc.getText();} catch { /* Missing text cannot account for this write. */ }
+    void this.saved(name,file,text,identity);
+    return true;
+  }
+
+  track(name: string | undefined, doc: vscode.TextDocument): void {
+    if (this.drafts.has(doc)) {
+      const original = this.drafts.get(doc);
+      if (original !== name) this.moved ??= original ?? name;
+      if (doc.isClosed) this.drafts.delete(doc);
+    } else if (doc.isDirty && !doc.isClosed) {
+      this.drafts.set(doc,name);
+      if (!this.stamps && name && !this.initialDrafts.has(name)) {
+        this.initialDrafts.set(name,currentInput(doc.uri.fsPath,name,this.tracking));
+      }
+    }
+  }
+
+  checkDrafts(current: Map<string,vscode.TextDocument>): void {
+    for (const [doc,name] of this.drafts) {
+      if (name && !doc.isClosed && current.get(name) !== doc) this.moved ??= name;
+    }
+    this.checkDestination();
+  }
+
+  destinationChanged(name: string): void {this.moved ??= name;}
+
+  checkDestination(): void {
+    if (this.moved) throw new Error('The save destination changed. Review ' + this.moved + ' before retrying.');
+  }
+
+  // A scan can straddle a verified save. Accept both ends of that transition,
+  // but remember any other observation even if the caller has to rescan.
+  beginScan() {
+    if (!this.stamps) return;
+    const before = new Map(this.stamps);
+    return (current: Map<string,string>) => {
+      if (before.size !== current.size) this.requiresReview = true;
+      for (const [name,value] of current) {
+        if (!before.has(name)) this.requiresReview = true;
+        else if (before.get(name) !== value) this.record(name,value);
+      }
+    };
+  }
+
+  observe(name: string, file: string, removed: boolean): string | undefined {
+    const value = removed ? undefined : currentInput(file,name,this.tracking);
+    this.record(name,value);
+    return value;
+  }
+  record(name: string, value?: string): void {
+    const expected = this.stamps ? this.stamps.get(name) : this.proofs.get(name)?.value;
+    if (!value || value !== expected) {
+      if (this.changes.has(name) && this.changes.get(name) !== value) this.requiresReview = true;
+      this.changes.set(name,value);
+    }
+  }
+  saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {
+    if (text === undefined) {
+      this.requiresReview = true;
+      return Promise.resolve(undefined);
+    }
+    const generation = this.generation;
+    const operation = verifiedSave(file,text,this.tracking,name,expected).then(value => {
+      if (generation !== this.generation) return;
+      // A verified save may advance a stamp, but only a fresh confirmation
+      // can admit a new input, even if it disappears before the next scan.
+      const existing = this.stamps ? this.stamps.has(name) : this.initialDrafts.get(name) !== undefined;
+      if (!value || !existing) {this.requiresReview = true; return;}
+      if (this.changes.get(name) === value) this.changes.delete(name);
+      this.stamps?.set(name,value);
+      this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
+      return value;
+    });
+    this.pending.add(operation);
+    void operation.then(() => this.pending.delete(operation), () => this.pending.delete(operation));
+    return operation;
+  }
+  async account(name: string, file: string, text: string): Promise<string | undefined> {
+    await this.settled();
+    const proof = this.proofs.get(name);
+    // Keep the identity verified at notification time. The caller compares
+    // it with the scan, including a scan that preceded this save.
+    if (proof?.file === file && proof.text === createHash('sha256').update(text,'utf16le').digest('hex')) return proof.value;
+    return this.saved(name,file,text);
+  }
+  async settled(): Promise<void> {
+    while (this.pending.size) await Promise.all([...this.pending]);
+  }
+  get changed(): boolean {return this.pending.size > 0 || this.requiresReview || this.changes.size > 0;}
+  matches(current: Map<string,string>): boolean {
+    return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
+  }
+  reset(current: Map<string,string>): boolean {
+    const next = new Map(current);
+    // The initial scan may straddle Auto Save. Only an existing draft can
+    // transition from its selection stamp to a verified editor write.
+    if (!this.stamps) {
+      for (const [name,before] of this.initialDrafts) {
+        const after = this.proofs.get(name)?.value;
+        const seen = current.get(name);
+        if (seen !== before && (!after || seen !== after)) this.requiresReview = true;
+        if (after && seen === before) next.set(name,after);
+      }
+      this.initialDrafts.clear();
+    }
+    const changed = !this.matches(current);
+    this.generation++;
+    this.proofs.clear();
+    this.stamps = next;
+    this.changes.clear();
+    this.requiresReview = false;
+    return changed;
+  }
+}

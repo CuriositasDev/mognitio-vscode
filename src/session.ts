@@ -2,7 +2,7 @@ import type { DocumentSelector } from 'vscode-languageclient/node';
 import * as vscode from 'vscode';
 import { spawn, execFile, ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
-import { promises as fs, constants } from 'node:fs';
+import { promises as fs, constants, lstatSync } from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
@@ -14,11 +14,11 @@ import {
 import { compatibleVersion, selectedClientCapabilities, contains } from './policy';
 import { guardedTransports } from './transport';
 import { DiagnosticGate } from './diagnostics';
-import { ManifestBaseline, ManifestDiagnostics } from './manifest';
+import { ManifestBaseline, ManifestDiagnostics, type ManifestDisk } from './manifest';
 import { keyOf, stamp, type ManifestObserver } from './projectContext';
 
 type ManifestRead = {skipped: true; unusable: boolean} |
-  {skipped?: false; hash: string; text?: string; stable: boolean};
+  {skipped?: false; hash: string; text?: string; initial: string; stable: boolean};
 
 const execute = promisify(execFile);
 class Client extends LanguageClient {
@@ -98,6 +98,7 @@ export class Session {
     readonly output: vscode.LogOutputChannel,
     readonly expected: string | undefined,
     private readonly manifestFor?: (folder: string) => ManifestObserver | undefined,
+    private readonly observeInput?: (key: string) => void,
   ) {}
   async setRootlessDocuments(documents: readonly vscode.TextDocument[]): Promise<void> {
     const client = this.client;
@@ -163,7 +164,7 @@ export class Session {
   manifest(uri: vscode.Uri): boolean {
     return !!this.folder && uri.fsPath === path.join(this.folder.uri.fsPath, 'mognitio.toml');
   }
-  private async manifestDisk(freshness?: {confirmed: string | undefined}): Promise<string | undefined> {
+  private async manifestDisk(baseline?: ManifestBaseline): Promise<ManifestDisk | undefined> {
     if (!this.folder) return;
     const folder = this.folder.uri.fsPath;
     const manifest = path.join(folder, 'mognitio.toml');
@@ -188,11 +189,10 @@ export class Session {
         // Diagnostics require matching bytes across attempts. Leave cache
         // updates to the caller after it checks for a newer notification.
         if (previous !== undefined && previous !== result.hash) consistent = false;
-        // An unstable first observation can already contain a newer file's
-        // bytes. Only evidence captured before this receipt can establish
-        // freshness during a retry or concurrent restore.
-        if (freshness && !result.stable && result.hash !== freshness.confirmed) consistent = false;
-        if (result.stable) return consistent ? result.hash : undefined;
+        // Even a stable read can start after a post-receipt write. Bind every
+        // attempt to the same receipt evidence, including open/stat delays.
+        if (baseline && !baseline.acceptsRead(result.hash,result.initial,result.stable)) consistent = false;
+        if (result.stable) return consistent ? {hash:result.hash,stamp:result.initial} : undefined;
         previous = result.hash;
       }
       observe?.(Promise.reject(new Error('The project manifest kept changing.')));
@@ -201,6 +201,7 @@ export class Session {
   }
   private async readManifest(file: fs.FileHandle, manifest: string, capture: boolean): Promise<ManifestRead | undefined> {
     const stat = await file.stat({bigint:true});
+    this.observeInput?.(keyOf(stat));
     if (!stat.isFile() || stat.nlink === 0n) return;
     const limit = 4 * 1024 * 1024;
     const unusable = stat.nlink !== 1n;
@@ -222,15 +223,16 @@ export class Session {
     // replacement, deletion or symlink, even if a hard link survives.
     const after = await file.stat({bigint:true});
     const entry = await fs.lstat(manifest, {bigint:true});
+    this.observeInput?.(keyOf(entry));
     if (!entry.isFile() || after.nlink === 0n || entry.nlink === 0n || keyOf(after) !== keyOf(entry)) return;
     // Hard links can support diagnostics but cannot be command inputs.
     const text = chunks && after.nlink === 1n && entry.nlink === 1n ? Buffer.concat(chunks).toString('utf8') : undefined;
-    return {hash:hash.digest('hex'),text,stable:stamp(stat) === stamp(after) && stamp(after) === stamp(entry)};
+    return {hash:hash.digest('hex'),text,initial:stamp(stat),stable:stamp(stat) === stamp(after) && stamp(after) === stamp(entry)};
   }
-  private observeManifest(uri: vscode.Uri, disk: string | undefined): void {
-    this.manifestBaseline?.observe(disk);
+  private observeManifest(uri: vscode.Uri, disk: ManifestDisk | undefined): void {
+    this.manifestBaseline?.observe(disk?.hash);
     const revision = this.manifestDiagnostics.revision;
-    this.manifestDiagnostics.observe(disk);
+    this.manifestDiagnostics.observe(disk?.hash,disk?.stamp);
     if (revision !== this.manifestDiagnostics.revision) this.cache.delete(uri.toString());
   }
   private showManifest(uri: vscode.Uri): void {
@@ -258,12 +260,22 @@ export class Session {
     if (!valid()) return;
     const receive = ++this.manifestReceive;
     ++this.manifestRead;
-    const baseline = this.manifestBaseline = new ManifestBaseline();
-    const freshness = {confirmed:this.manifestDiagnostics.confirmedDisk};
+    // Capture only metadata synchronously, before open or stat can yield to a
+    // writer. Hashing and command observations remain asynchronous and bounded.
+    let receipt: string | undefined;
+    try {
+      const entry = lstatSync(uri.fsPath,{bigint:true});
+      this.observeInput?.(keyOf(entry));
+      if (entry.isFile() && entry.nlink > 0n) receipt = stamp(entry);
+    } catch { /* Missing or unsafe receipt entries cannot anchor diagnostics. */ }
+    if (receipt === undefined && this.folder) {
+      this.manifestFor?.(this.folder.uri.fsPath)?.(Promise.reject(new Error('Missing or unsafe project manifest.')));
+    }
+    const baseline = this.manifestBaseline = new ManifestBaseline(receipt,this.manifestDiagnostics.confirmedDisk);
     // A newer receipt supersedes earlier restore reads, without changing disk generation.
     this.manifestObservation = undefined;
     const current = () => valid() && receive === this.manifestReceive;
-    const before = await this.manifestDisk(freshness);
+    const before = await this.manifestDisk(baseline);
     while (this.manifestObservation) await this.manifestObservation;
     if (!current()) return;
     this.manifestBaseline = undefined;
@@ -274,7 +286,7 @@ export class Session {
     }
     // Establish this notification's baseline, not the cache's pre-receipt generation.
     // Every authoritative observation since receipt must agree with the first hash.
-    if (!baseline.accepts(before)) return;
+    if (!baseline.accepts(before.hash)) return;
     this.observeManifest(uri, before);
     this.showManifest(uri);
     const revision = this.manifestDiagnostics.revision;
@@ -283,12 +295,12 @@ export class Session {
     // Apply in this continuation, with no await between the final check and cache/display.
     while (this.manifestObservation) await this.manifestObservation;
     if (!current() || revision !== this.manifestDiagnostics.revision) return;
-    if (before !== after || !this.manifestDiagnostics.matches(after)) {
+    if (!after || before.hash !== after.hash || !this.manifestDiagnostics.matches(after.hash)) {
       this.observeManifest(uri, undefined);
       this.showManifest(uri);
       return;
     }
-    this.manifestDiagnostics.publish(after, diagnostics);
+    this.manifestDiagnostics.publish(after.hash, diagnostics,after.stamp);
     this.cache.set(uri.toString(), diagnostics);
     this.showManifest(uri);
   }

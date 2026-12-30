@@ -25,7 +25,8 @@ export class ProjectLinks implements vscode.Disposable {
   private disposed = false;
   constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string, failure?: string) => void,
               private readonly manifestFor?: (folder: string, key: string) => ManifestObserver | undefined,
-              private readonly checkWorkspace?: () => void) {
+              private readonly checkWorkspace?: () => void,
+              private readonly observeInput?: (key: string) => void) {
     const provider: vscode.TerminalLinkProvider<Link> = {
       provideTerminalLinks: context => this.provide(context),
       handleTerminalLink: link => this.follow(link),
@@ -100,6 +101,11 @@ export class ProjectLinks implements vscode.Disposable {
     this.loseMembership(state, 'The project manifest was removed or replaced.', 'manifest');
   }
 
+  private tracking(state: Result) {
+    return {observeManifest:this.observer(state), observeInput:this.observeInput,
+      manifestUnavailable:() => this.manifestUnavailable(state)};
+  }
+
   private async readInput(state: Result, root: string, name: string): Promise<Input> {
     const parts = name.split('/');
     let current = root;
@@ -107,9 +113,7 @@ export class ProjectLinks implements vscode.Disposable {
       current = path.join(current,part);
       if (!(await fs.lstat(current)).isDirectory()) throw Error('Unsafe input');
     }
-    const observed = await readInputFile(path.join(root,name),name,{
-      observeManifest:this.observer(state), manifestUnavailable:() => this.manifestUnavailable(state)
-    });
+    const observed = await readInputFile(path.join(root,name),name,this.tracking(state));
     if (!observed) throw Error('Changed input');
     const {identity,bytes} = observed;
     return {name,identity,hash:digest(bytes),textHash:digest(editorText(bytes))};
@@ -198,7 +202,7 @@ export class ProjectLinks implements vscode.Disposable {
     try {
       const root = state.root;
       if (!await this.checkProject(state)) return false;
-      const names = await listInputs(root,() => this.manifestUnavailable(state));
+      const names = await listInputs(root,this.tracking(state));
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
         throw Error('Changed source set');
       }
@@ -340,7 +344,7 @@ export class ProjectLinks implements vscode.Disposable {
         return documents.find(doc => doc.uri.scheme === 'file' && doc.uri.fsPath === file) ??
           documents.find(doc => doc.uri.scheme === 'file' &&
             relativeInput({root,folder:state.workspaceRoot!},doc.uri.fsPath) === target.file &&
-            matchesInput(root,target.file,doc.uri.fsPath,record.identity)) ??
+            matchesInput(root,target.file,doc.uri.fsPath,record.identity,this.tracking(state))) ??
           vscode.workspace.openTextDocument(vscode.Uri.file(file));
       });
       if (!opened) {refuse(); return;}
@@ -349,7 +353,7 @@ export class ProjectLinks implements vscode.Disposable {
       const verify = () => !document.isClosed && document.uri.scheme === 'file' &&
         document.version === version && !this.documentChanged(state,record,document) &&
         digest(document.getText(range)) === target.selectedHash &&
-        matchesInput(root,record.name,document.uri.fsPath,record.identity,() => this.manifestUnavailable(state));
+        matchesInput(root,record.name,document.uri.fsPath,record.identity,this.tracking(state));
       const shown = await this.guarded(state, generation, () => vscode.window.showTextDocument(document), verify);
       if (!shown) {refuse(); return;}
       const editor = await shown.value;
