@@ -108,6 +108,7 @@ class SourceWatch:
         self.selector = selector
         self.paths = {}  # watch descriptor -> (project-relative directory, present at launch)
         self.pending = set()
+        self.compiling = False
         self.manifest_replaced = False
         self.changed = set()
         self.error = None
@@ -178,19 +179,20 @@ class SourceWatch:
     def poll(self):
         # Process arrivals while the CLI runs. A directory reported as empty
         # can acquire and lose inputs before the next command checkpoint.
+        listing = None
         try:
             while self.stream:
                 events = self.stream.read(65536)
                 if events:
-                    self.observe(events)
+                    self.observe(events, listing)
                 elif self.pending:
                     # Drain earlier opens before each listing, including those
                     # of nested directories discovered by the previous listing.
-                    relative = self.pending.pop()
+                    listing = self.pending.pop()
                     try:
-                        collect_sources(self.root, self.changed, set(), self, subtree=relative)
+                        collect_sources(self.root, self.changed, set(), self, subtree=listing)
                     except (ValueError, OSError):
-                        self.changed.add(relative + os.sep)
+                        self.changed.add(listing + os.sep)
                 else:
                     break
                 # A positive observation is final for this launch. Do not
@@ -202,7 +204,7 @@ class SourceWatch:
             self.close()
         return self.changed
 
-    def observe(self, events):
+    def observe(self, events, listing):
         offset = 0
         while offset < len(events):
             wd, mask, _, size = INOTIFY_EVENT.unpack_from(events, offset)
@@ -216,7 +218,7 @@ class SourceWatch:
                 self.paths.pop(wd, None)
                 continue
             parent, _ = self.paths.get(wd, (None, None))
-            if parent is None or (mask & IN_OPEN and not (name and self.pending and mask & IN_ISDIR)):
+            if parent is None or (mask & IN_OPEN and not (self.compiling and name and mask & IN_ISDIR)):
                 continue
             if not name:
                 self.changed.add(parent + os.sep)
@@ -226,9 +228,10 @@ class SourceWatch:
             relative = name if parent == '.' else os.path.join(parent, name)
             if mask & IN_ISDIR:
                 if mask & IN_OPEN:
-                    # The CLI enumerates each source directory. If it could have
-                    # visited this one before subscription, its inputs are unknown.
-                    if relative in self.pending:
+                    # A child may be opened and removed before the first listing
+                    # of its parent. Keep that boundary through the next drain,
+                    # excluding our own open of the directory being listed.
+                    if relative != listing and (relative in self.pending or parent in self.pending or parent == listing):
                         self.changed.add(relative + os.sep)
                 elif mask & (IN_DELETE | IN_MOVED_FROM):
                     self.detach(relative)
@@ -936,7 +939,12 @@ class Supervisor:
         if not approved or changed_paths:
             return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,
                     'changedPaths': changed_paths}
+        monitor.compiling = True
         outcome = self.run_child(argv, self.root, command)
+        # Consume any outstanding compiler opens before verification starts
+        # walking the tree itself. Keep monitoring actual changes until commit.
+        monitor.poll()
+        monitor.compiling = False
         rc = outcome['exitCode']
         result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}
         if self.cancelled and self.cancel_reason:

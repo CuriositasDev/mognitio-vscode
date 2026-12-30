@@ -1,10 +1,11 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
-import {lstatSync, realpathSync, watch, type FSWatcher} from 'node:fs';
-import {changedPaths, currentInput, editorStamp, InputsChanged, keyOf, manifest, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
+import {lstatSync, realpathSync, watch, type FSWatcher, type Dirent} from 'node:fs';
+import {changedPaths, currentInput, editorStamp, InputsChanged, keyOf, manifest, type ManifestTracking, type Project, type SourceRead, readInputFile, relativeInput, sameInputs} from './projectContext';
 
 export type DiskEvent = 'change' | 'create' | 'delete';
+const textHash = (text: string) => createHash('sha256').update(text,'utf16le').digest('hex');
 type Listener = (name: string, kind: DiskEvent, file: string) => void;
 const watches = new Map<string,{listeners: Set<Listener>; subscriptions: vscode.Disposable[]}>();
 
@@ -72,7 +73,7 @@ export async function verifiedSave(file: string, text: string, tracking?: Manife
 export class InputReview {
   // A single observed stamp can still be explained by an editor save.
   // An absent stamp means the change needs explicit review regardless.
-  private readonly changes = new Map<string,{existed: boolean; stamp?: string}>();
+  private readonly changes = new Map<string,{existed: boolean; stamp?: string; text?: string}>();
   private readonly affected = new Map<string,boolean>();
   private moved?: string;
   private stamps?: Map<string,string>;
@@ -81,10 +82,11 @@ export class InputReview {
   private initialScans: InputsChanged[] = [];
   private initialChecks: ((baseline: Map<string,string>) => void)[] = [];
   private initialDirectories = new Set<string>();
+  private enumerated = new Map<string,Set<string>>();
   private pending = new Set<Promise<unknown>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
-  private directories: Map<string,FSWatcher> | undefined = new Map();
+  private directories: Map<string,{key: string; watcher: FSWatcher; children: boolean}> | undefined = new Map();
 
   // An explicit undefined remembers a draft outside this project. An alias
   // can move a draft in either direction, even as Auto Save makes it clean.
@@ -94,18 +96,53 @@ export class InputReview {
 
   // A folder event can overtake the end of the initial walk. Preserve the
   // first observation of each input even while siblings are still being read.
+  readonly observeDirectory = (dir: string, entries: Dirent[]): void => {
+    if (this.stamps || this.enumerated.has(dir)) return;
+    const children = new Set<string>();
+    // An absent ancestor means every later file below it is new.
+    if (this.enumerated.get(path.dirname(dir))?.has(path.basename(dir)) !== false) {
+      for (const entry of entries) {
+        if (entry.isDirectory()) children.add(entry.name);
+        if (entry.isFile() && entry.name.endsWith('.mgn')) this.listed(path.join(dir,entry.name),null);
+      }
+    }
+    this.enumerated.set(dir,children);
+  };
+
   readonly listed = (name: string, value: string | null): void => {
     if (this.initialStamps.has(name) && this.initialStamps.get(name) !== null) return;
-    if (!this.initialScans.some(scan => scan.absent(name))) this.initialStamps.set(name,value);
+    if (!this.initialStamps.has(name) && this.enumerated.has(path.dirname(name))) {
+      this.initialStamps.set(name,undefined);
+    } else if (!this.initialScans.some(scan => scan.absent(name))) this.initialStamps.set(name,value);
   };
 
   // VS Code may report only the parent. Watch newly seen directories before
   // reading them, until the supervisor takes over or the review ends.
   readonly watchDirectory = (dir: string, name: string, key: string): void => {
     if (!this.directories) return;
-    this.directories.get(dir)?.close();
+    // A child watch follows its inode without reporting a move of an
+    // ancestor. Listen for the ancestor's own move on the same event queue.
+    let base = dir;
+    for (let parent = path.dirname(name); parent !== '.'; parent = path.dirname(parent)) {
+      base = path.dirname(base);
+      if (this.directories.has(base)) break;
+      this.subscribe(base,parent,keyOf(lstatSync(base,{bigint:true})),false);
+    }
+    this.subscribe(dir,name,key,true);
+  };
+
+  private subscribe(dir: string, name: string, key: string, children: boolean): void {
+    const entries = this.directories;
+    if (!entries) return;
+    const current = entries.get(dir);
+    if (current?.key === key) {
+      current.children ||= children;
+      return;
+    }
+    if (current) this.detach(dir);
     const watcher = watch(dir,{persistent:false},(event,child) => {
-      if (this.directories?.get(dir) !== watcher) return;
+      const entry = entries.get(dir);
+      if (entry?.watcher !== watcher) return;
       // Linux queues earlier child events before the directory's own rename
       // or deletion. Detach at that boundary, even if the path vanished earlier.
       if (!child || child === path.basename(dir)) {
@@ -115,16 +152,17 @@ export class InputReview {
           }
         } catch {return this.detach(dir);}
       }
+      if (!entry.children) return;
       if (!child) this.record(name + path.sep);
       else if (event === 'rename') notifyInputs(vscode.Uri.file(path.join(dir,child)),'create');
     });
     watcher.on('error',() => this.record(name + path.sep));
-    this.directories.set(dir,watcher);
-  };
+    entries.set(dir,{key,watcher,children});
+  }
 
   private detach(dir?: string): void {
     if (!this.directories) return;
-    for (const [file,watcher] of this.directories) {
+    for (const [file,{watcher}] of this.directories) {
       if (dir && file !== dir && !file.startsWith(dir + path.sep)) continue;
       watcher.close();
       this.directories.delete(file);
@@ -182,8 +220,8 @@ export class InputReview {
   // A scan can straddle a verified save. Accept both ends of that transition,
   // but remember any other observation even if the caller has to rescan.
   beginScan() {
-    // Concurrent diagnostic results never establish initial membership.
-    // Compare them once the command has finished its first complete walk.
+    // The first directory listing establishes membership. Compare stamps
+    // once the command has finished its first complete walk.
     if (!this.stamps) return (current: Map<string,string>) => {
       this.initialChecks.push(initial => this.compare(initial,current));
     };
@@ -193,9 +231,24 @@ export class InputReview {
 
   beginRead(name: string) {
     const before = this.stamps?.get(name);
-    return (value?: string) => {
+    return (read?: SourceRead) => {
       const compare = (prior?: string) => {
-        if (!value || value !== prior) this.record(name,value,prior !== undefined);
+        if (!read) return this.record(name);
+        const {initial,after,current,bytes} = read;
+        if (initial === after && after === current) {
+          if (initial !== prior) this.record(name,initial,prior !== undefined);
+          return;
+        }
+        // A diagnostic spanning a save is still unusable for navigation.
+        // Only matching bytes and verified endpoints explain the transition.
+        // A replacement save unlinks the old descriptor (no final stamp).
+        if (initial === prior && (after === undefined || after === initial || after === current)) {
+          try {
+            const text = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+            return this.record(name,current,true,textHash(text));
+          } catch { /* Invalid bytes cannot prove a save. */ }
+        }
+        this.record(name);
       };
       if (this.stamps) compare(before);
       else this.initialChecks.push(initial => compare(initial.get(name)));
@@ -241,12 +294,14 @@ export class InputReview {
     this.record(name,value,event !== 'create');
     return value;
   }
-  record(name: string, value?: string, existed = true): void {
-    const expected = this.stamps ? this.stamps.get(name) : this.proofs.get(name)?.value;
-    if (value && value === expected) return;
+  record(name: string, value?: string, existed = true, text?: string): void {
+    const proof = this.proofs.get(name);
+    const expected = this.stamps ? this.stamps.get(name) : proof?.value;
+    if (value && value === expected && (!text || text === proof?.text)) return;
     const first = this.changes.get(name);
     if (first) {
-      if (first.stamp !== value) first.stamp = undefined;
+      if (first.stamp !== value || (text && first.text && text !== first.text)) first.stamp = undefined;
+      first.text ??= text;
       return;
     }
     // A scan can already include a creation or omit a deletion. Until a
@@ -254,7 +309,7 @@ export class InputReview {
     if (this.stamps) existed = this.stamps.has(name);
     else if (this.initialStamps.has(name)) existed = this.initialStamps.get(name) !== undefined;
     else if (this.initialScans.some(scan => scan.absent(name))) existed = false;
-    this.changes.set(name,{existed,stamp:value});
+    this.changes.set(name,{existed,stamp:value,text});
   }
   saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {
     if (text === undefined) {
@@ -268,9 +323,10 @@ export class InputReview {
       // can admit a new input, even if it disappears before the next scan.
       const existing = this.stamps ? this.stamps.has(name) : this.initialStamps.get(name) != null;
       if (!value || !existing) {this.record(name); return;}
-      if (this.changes.get(name)?.stamp === value) this.changes.delete(name);
+      const change = this.changes.get(name), hash = textHash(text);
+      if (change?.stamp === value && (!change.text || change.text === hash)) this.changes.delete(name);
       this.stamps?.set(name,value);
-      this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
+      this.proofs.set(name,{file,text:hash,value});
       return value;
     });
     this.waitFor(operation);
@@ -286,7 +342,7 @@ export class InputReview {
     const proof = this.proofs.get(name);
     // Keep the identity verified at notification time. The caller compares
     // it with the scan, including a scan that preceded this save.
-    if (proof?.file === file && proof.text === createHash('sha256').update(text,'utf16le').digest('hex')) return proof.value;
+    if (proof?.file === file && proof.text === textHash(text)) return proof.value;
     return this.saved(name,file,text);
   }
   async settled(): Promise<void> {
@@ -333,6 +389,7 @@ export class InputReview {
       if (!this.affected.has(name)) this.affected.set(name,existed);
     }
     this.initialStamps.clear();
+    this.enumerated.clear();
     this.generation++;
     this.proofs.clear();
     this.stamps = next;
