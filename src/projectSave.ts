@@ -4,9 +4,7 @@ import {documents, verifiedSave} from './projectInputs';
 import {inspectInputs, sameRoot, listInputs, matchesInput, relativeInput, sameInputs, snapshot, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {
-  constructor(readonly saveReport?: string) {
-    super(saveReport ? 'Operation cancelled.\n' + saveReport : 'Operation cancelled.');
-  }
+  constructor() {super('Operation cancelled.');}
 }
 export function chosen<T>(value: T | undefined): T {
   if (value === undefined) throw new Cancelled();
@@ -183,6 +181,11 @@ function report(saved: Set<string>, pending: string[]): string {
   return 'Saved: ' + names([...saved]) + '\nUnsaved: ' + names(pending);
 }
 
+export function saveReport(state: ProjectState): string | undefined {
+  const saved = state.review?.savedNames;
+  if (saved?.size) return report(saved,remaining(state));
+}
+
 function changes(state: ProjectState, stamps: Map<string,string>): string {
   const groups: Record<string,string[]> = state.review?.takeChanges(stamps) ?? {};
   const lines = Object.entries(groups).filter(([,files]) => files.length)
@@ -248,10 +251,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       return {...inputs,current};
     }
   } catch (e) {
-    if (e instanceof Cancelled) {
-      if (!saved.size) throw e;
-      throw new Cancelled(report(saved,remaining(state)));
-    }
+    if (e instanceof Cancelled) throw e;
     throw new Error(String(e) + '\n' + report(saved,remaining(state)));
   }
 }

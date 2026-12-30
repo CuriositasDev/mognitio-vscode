@@ -6,8 +6,8 @@ import type {ProjectState} from './projectHistory';
 import {documents} from './projectInputs';
 import {argumentsForRun, confirmCommand, destination, type Destination, folders, titleOf} from './projectPrompts';
 import {BuildPublication} from './projectPublication';
-import {Cancelled, checkLocation, dirtyInputs, prepareInputs} from './projectSave';
-import {ProjectSupervisor, type CliIdentity, type ProjectCommand, WorkspaceFolderError} from './projectSupervisor';
+import {Cancelled, checkLocation, dirtyInputs, prepareInputs, saveReport} from './projectSave';
+import {ProjectSupervisor, type CliIdentity, type ExecutionResult, type ProjectCommand, WorkspaceFolderError} from './projectSupervisor';
 import {ProjectTerminal} from './projectTerminal';
 
 type Report = (message: string) => void;
@@ -233,6 +233,21 @@ export class ProjectOperation {
     }
   }
 
+  private finish(terminal: ProjectTerminal, result: ExecutionResult): void {
+    // Both prompt and supervisor cancellation can follow a successful save.
+    // The input review is released as soon as the project process starts.
+    if (result.status === 'cancelled') {
+      result.error ??= this.failure;
+      const summary = saveReport(this.state);
+      if (summary) {
+        if (terminal.available) {
+          for (const line of summary.split('\n')) terminal.note(line);
+        } else void vscode.window.showInformationMessage('Operation cancelled.\n' + summary);
+      }
+    }
+    terminal.finish(result);
+  }
+
   async run(report: Report): Promise<void> {
     const cli = await this.inspect(report);
     report('Confirming options');
@@ -250,10 +265,9 @@ export class ProjectOperation {
       terminal.note(titleOf(command) + ' · ' + root + ' · CLI ' + cli.version + ' · ' + cli.build);
       const run = await this.execute(approval,terminal,report);
       const {result} = run;
-      if (result.status === 'cancelled') result.error ??= this.failure;
       await this.publication?.complete(result,state,approval.generation);
       this.publication = undefined;
-      terminal.finish(result);
+      this.finish(terminal,result);
       completed = true;
       if (result.error || result.status === 'pending') {
         void vscode.window.showWarningMessage('Mognitio · ' + root + ' · ' + (result.error ?? 'Cleanup is pending.'));
@@ -264,14 +278,12 @@ export class ProjectOperation {
         terminal.note('Unable to verify results for navigation. Run the command again.');
         return;
       }
-      if (state.executing && approval.output) state.history.discard(approval.output.path);
-      if (error instanceof Cancelled && error.saveReport) {
-        if (terminal.available) {
-          for (const line of error.saveReport.split('\n')) terminal.note(line);
-        } else void vscode.window.showInformationMessage(error.message);
+      if (error instanceof Cancelled) {
+        this.finish(terminal,{status:'cancelled',outputComplete:true});
+        return;
       }
-      terminal.finish({status:error instanceof Cancelled ? 'cancelled' : 'failed',
-        error:error instanceof Cancelled ? undefined : String(error), outputComplete:true});
+      if (state.executing && approval.output) state.history.discard(approval.output.path);
+      terminal.finish({status:'failed', error:String(error), outputComplete:true});
       throw error;
     } finally {state.executing = undefined;}
   }

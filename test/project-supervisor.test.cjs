@@ -57,9 +57,21 @@ test('Run verification mismatch leaves the original result without links',async 
  const f=await fixture(t,"os.write(2,('mgn: src/demo.mgn:1:1: '+sys.argv[1]+'\\n').encode())\nsys.exit(1)");
  const result=await f.supervisor.execute(f.options);assert.equal(result.exitCode,1);assert.equal(result.confirmedStderr,undefined);
 });
-test('changed inputs are rejected before the project process starts',async t=>{
+test('changed inputs return the affected paths before the project process starts',async t=>{
  const f=await fixture(t,"raise Exception('must not start')");fs.writeFileSync(path.join(f.root,'src/demo.mgn'),'changed');let started=false;
- await assert.rejects(()=>f.supervisor.execute(f.options,{started(){started=true;}}),/inputs changed/);assert.equal(started,false);
+ const result=await f.supervisor.execute(f.options,{started(){started=true;}});
+ assert(!started);
+ assert.equal(result.status,'retry');
+ assert.equal(result.inputsChanged,true);
+ assert.deepEqual(result.changedPaths,['src/demo.mgn']);
+});
+test('cancelled supervisor acknowledges an execute request without starting a child',async t=>{
+ const f=await fixture(t,'pass');
+ await f.supervisor.cancel();
+ let started=false;
+ const result=await f.supervisor.execute(f.options,{started(){started=true;}});
+ assert.equal(result.status,'cancelled');
+ assert(!started);
 });
 test('cancellation kills a TERM-resistant escaped grandchild before confirming cleanup',async t=>{
  const f=await fixture(t,"child=os.fork()\nif child==0:\n os.setsid();signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(30)\nelse:\n os.write(1,str(child).encode());time.sleep(30)");let pid,ready;
@@ -152,11 +164,11 @@ test('a hanging probe can be stopped and leaves no recovery hold',async t=>{
  await supervisor.dispose();
  assert.equal(await ProjectSupervisor.pending(f.root,f.directory),undefined);
 });
-test('a project with a replaced source directory cannot start',async t=>{
+for(const approved of [true,false])test('a project with a replaced source directory cannot start, approved='+approved,async t=>{
  const f=await fixture(t,'pass');
  fs.renameSync(path.join(f.root,'src'),path.join(f.root,'other'));
  fs.symlinkSync('other',path.join(f.root,'src'));
- await assert.rejects(f.supervisor.execute(f.options),/source directory/);
+ await assert.rejects(f.supervisor.execute(f.options,{beforeLaunch:()=>approved}),/source directory/);
 });
 test('an abnormal successful compiler leaving descendants cannot request publication',async t=>{
  const f=await fixture(t,"child=os.fork()\nif child==0:\n os.setsid();time.sleep(30)\nelse:\n sys.exit(0)");
@@ -333,10 +345,10 @@ os.open = test_open
  const active=new Set(),saves=new Set(),messages=[],errors=[],confirmations=[],details=[];
  const disposable=()=>({dispose(){}});
  const uri=file=>({scheme:'file',fsPath:file});
- const observers=new Set(),deletions=new Set(),hooks={};
+ const observers=new Set(),creations=new Set(),deletions=new Set(),hooks={};
  const watcher=pattern=>({
   onDidChange(fn){observers.add(fn);return {dispose(){observers.delete(fn);}};},
-  onDidCreate(fn){return this.onDidChange(fn);},
+  onDidCreate(fn){creations.add(fn);return {dispose(){creations.delete(fn);}};},
   onDidDelete(fn){
    const item={base:pattern.base.fsPath,fn};
    deletions.add(item);return {dispose(){deletions.delete(item);}};
@@ -348,6 +360,7 @@ os.open = test_open
   for(const {fn} of targets)fn(uri(path.join(base,name)));
  };
  const notify=name=>{for(const fn of observers)fn(uri(path.join(f.root,name)));};
+ hooks.created=name=>{for(const fn of creations)fn(uri(path.join(f.root,name)));};
  hooks.saved=doc=>{for(const fn of saves)fn(doc);};
  hooks.edited=document=>{for(const fn of active)fn({document,contentChanges:[{text:document.getText()}]});};
  const other=path.join(f.directory,'other'),output=path.join(other,'src','app');
@@ -551,6 +564,111 @@ async function priorBuild(h){
  assert(state.history.previous(h.output));
  return state;
 }
+
+for(const phase of ['preflight','autosave','launch'])test('cancel before launch preserves the previous Build, '+phase,async t=>{
+ const h=await commandFixture(t,phase),state=await priorBuild(h);
+ const before=fs.statSync(h.output).ino,doc=h.edit(sourceName,'saved once');
+ h.messages.length=0;
+ fs.unlinkSync(h.staged);
+ await h.pause('build',()=>{
+  assert(!doc.isDirty);
+  // A concurrent set mismatch must not win over an accepted cancellation.
+  if(phase==='autosave')fs.writeFileSync(path.join(h.f.root,'src/extra.mgn'),'extra');
+  h.commands.active.get(state.project.key).cancel();
+ });
+ assert.equal(fs.readFileSync(doc.uri.fsPath,'utf8'),'saved once');
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+ assert(!fs.existsSync(h.staged));
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert(state.history.previous(h.output));
+ const output=h.messages.join('');
+ assert.match(output,/\[Mognitio\] cancelled/);
+ assert.doesNotMatch(output,/failed|Exit code/);
+ assert.match(output,/Saved: src\/demo\.mgn/);
+ // Retain the candidate, but require a new one-time replacement decision.
+ await h.commands.run('build');
+ assert.match(h.details.at(-1),/Replace previous build/);
+ assert.notEqual(fs.statSync(h.output).ino,before);
+ assert.deepEqual(h.errors,[]);
+});
+
+for(const op of ['run','test','build'])for(const accept of [false,true]){
+ test('supervisor first detects an edit at launch, '+op+' accept='+accept,async t=>{
+  const h=await commandFixture(t,'autosave'),state=op==='build'&&await priorBuild(h);
+  const before=state&&fs.statSync(h.output).ino;
+  const added=path.join(h.f.root,'src/new.mgn'),removed=path.join(h.f.root,'src/old.mgn');
+  if(op==='run')fs.writeFileSync(removed,'old');
+  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')&&!accept?undefined:action;
+  h.messages.length=0;
+  await h.pause(op,()=>{
+   // No workspace change or host watcher notification forces a retry.
+   if(op==='run'){
+    fs.unlinkSync(removed);
+    fs.writeFileSync(added,'new');
+   }else fs.writeFileSync(path.join(h.f.root,sourceName),'external');
+  });
+  assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+  const detail=h.details.at(-1);
+  if(op==='run'){
+   assert.match(detail,/Added: src\/new\.mgn/);
+   assert.match(detail,/Removed: src\/old\.mgn/);
+  }else assert.match(detail,/Modified: src\/demo\.mgn/);
+  if(state){
+   assert.equal(fs.statSync(h.output).ino!==before,accept);
+   assert(state.history.previous(h.output));
+  }else{
+   const log=path.join(h.f.root,'started');
+   if(accept)assert.equal(fs.readFileSync(log,'utf8'),op==='test'?'external':'source snapshot\n');
+   else assert(!fs.existsSync(log));
+  }
+  assert.match(h.messages.join(''),accept?/Exit code 0/:/\[Mognitio\] cancelled/);
+ });
+}
+
+test('source disappears between the supervisor listing and file read',async t=>{
+ const h=await commandFixture(t,'compare'),file=path.join(h.f.root,'src/other.mgn');
+ fs.writeFileSync(file,'original');
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('test',()=>fs.unlinkSync(file));
+ assert.match(h.details.at(-1),/Removed: src\/other\.mgn/);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+test('unsafe input at launch remains a failure',async t=>{
+ const h=await commandFixture(t,'compare'),file=path.join(h.f.root,sourceName);
+ await h.pause('test',()=>fs.linkSync(file,path.join(h.f.root,'copy')),/unsafe project input/i);
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+ assert.match(h.messages.join(''),/failed/);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+for(const [events,label] of [['create','Added'],['delete','Removed'],['create delete','Temporary'],
+ ['delete create','Modified'],['create change','Added'],['change delete','Removed']]){
+ test('initial scan retains the first input event, '+events,async t=>{
+  const h=await commandFixture(t,'validate'),name='src/other.mgn',file=path.join(h.f.root,name);
+  if(!events.startsWith('create'))fs.writeFileSync(file,'original');
+  h.hooks.enumerate=()=>{
+   h.hooks.enumerate=undefined;
+   for(const kind of events.split(' ')){
+    if(kind==='delete'){
+     fs.unlinkSync(file);
+     h.hooks.deleted(h.f.root,name);
+    }else{
+     fs.writeFileSync(file,kind);
+     if(kind==='create')h.hooks.created(name);
+     else h.notify(name);
+    }
+   }
+  };
+  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+  await h.commands.run('test');
+  assert.match(h.confirmations.at(-1),/^Project inputs changed/);
+  assert.deepEqual(h.details.at(-1).split('\n').filter(line=>line.includes(name)),[label+': '+name]);
+  assert(!fs.existsSync(path.join(h.f.root,'started')));
+  assert.deepEqual(h.errors,[]);
+ });
+}
+
 for(const phase of ['grant','rename']){
  test('a pending namespace observation blocks replacement at '+phase,async t=>{
   const h=await commandFixture(t,phase);

@@ -31,7 +31,7 @@ export async function verifiedSave(file: string, text: string, tracking?: Manife
 export class InputReview {
   // A single observed stamp can still be explained by an editor save.
   // An absent stamp means the change needs explicit review regardless.
-  private readonly changes = new Map<string,string | undefined>();
+  private readonly changes = new Map<string,{existed: boolean; stamp?: string}>();
   private readonly affected = new Map<string,boolean>();
   private moved?: string;
   private stamps?: Map<string,string>;
@@ -105,16 +105,24 @@ export class InputReview {
     }
   }
 
-  observe(name: string, file: string, removed: boolean): string | undefined {
-    const value = removed ? undefined : currentInput(file,name,this.tracking);
-    this.record(name,value);
+  observe(name: string, file: string, event: 'create' | 'change' | 'delete' = 'change'): string | undefined {
+    const value = event === 'delete' ? undefined : currentInput(file,name,this.tracking);
+    this.record(name,value,event !== 'create');
     return value;
   }
-  record(name: string, value?: string): void {
+  record(name: string, value?: string, existed = true): void {
     const expected = this.stamps ? this.stamps.get(name) : this.proofs.get(name)?.value;
     if (value && value === expected) return;
-    if (this.changes.has(name) && this.changes.get(name) !== value) value = undefined;
-    this.changes.set(name,value);
+    const first = this.changes.get(name);
+    if (first) {
+      if (first.stamp !== value) first.stamp = undefined;
+      return;
+    }
+    // A scan can already include a creation or omit a deletion. Until a
+    // baseline exists, the first event establishes prior membership.
+    if (this.stamps) existed = this.stamps.has(name);
+    else if (this.initialDrafts.has(name)) existed = this.initialDrafts.get(name) !== undefined;
+    this.changes.set(name,{existed,stamp:value});
   }
   saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {
     if (text === undefined) {
@@ -128,7 +136,7 @@ export class InputReview {
       // can admit a new input, even if it disappears before the next scan.
       const existing = this.stamps ? this.stamps.has(name) : this.initialDrafts.get(name) !== undefined;
       if (!value || !existing) {this.record(name); return;}
-      if (this.changes.get(name) === value) this.changes.delete(name);
+      if (this.changes.get(name)?.stamp === value) this.changes.delete(name);
       this.stamps?.set(name,value);
       this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
       return value;
@@ -167,11 +175,8 @@ export class InputReview {
     // Reset the scan independently of the prompt. A retry can collect
     // several observations before a stable batch is ready to show.
     const changed = this.changed;
-    for (const name of this.changes.keys()) {
-      if (this.affected.has(name)) continue;
-      const existed = this.stamps?.has(name) ?? (this.initialDrafts.has(name) ?
-        this.initialDrafts.get(name) !== undefined : current.has(name));
-      this.affected.set(name,existed);
+    for (const [name,{existed}] of this.changes) {
+      if (!this.affected.has(name)) this.affected.set(name,existed);
     }
     this.initialDrafts.clear();
     this.generation++;

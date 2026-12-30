@@ -124,12 +124,13 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       vscode.workspace.onDidCloseTextDocument(d => capture(d, false))
     );
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(project.folder), '{mognitio.toml,src/**/*}'));
-    const event = (uri: vscode.Uri, removed: boolean) => {
+    const event = (uri: vscode.Uri, kind: 'create' | 'change' | 'delete') => {
       if (this.disposed) return;
       const name = relativeInput(project, uri.fsPath);
       if (!name) return;
       const active = this.executing;
-      const value = this.review ? this.review.observe(name,uri.fsPath,removed) :
+      const removed = kind === 'delete';
+      const value = this.review ? this.review.observe(name,uri.fsPath,kind) :
         removed ? undefined : currentInput(uri.fsPath,name,this);
       if (active && (!value || value !== active.stamps.get(name))) active.changed = true;
       if (name === manifest) {
@@ -137,8 +138,8 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
         this.disk();
       }
     };
-    this.subscriptions.push(watcher, watcher.onDidChange(u => event(u,false)),
-      watcher.onDidCreate(u => event(u,false)), watcher.onDidDelete(u => event(u,true)));
+    this.subscriptions.push(watcher, watcher.onDidChange(u => event(u,'change')),
+      watcher.onDidCreate(u => event(u,'create')), watcher.onDidDelete(u => event(u,'delete')));
   }
 
   beginReview() {
