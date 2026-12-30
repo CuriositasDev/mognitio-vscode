@@ -257,6 +257,8 @@ for(const delivered of [true,false])test('transport loss after rename with publi
 // supervisor side so the editor can change after a request has crossed IPC.
 async function commandFixture(t,phase){
  const program=[
+  "if os.path.exists('diagnose'):",
+  " print('mgn: src/demo.mgn:1:1: type: invalid value [bytes 0,1)',file=sys.stderr);sys.exit(1)",
   "if sys.argv[1]=='build':",
   " target=sys.argv[sys.argv.index('-o')+1]",
   " open(target,'wb').write(b'#!/bin/sh\\nexit 0\\n')",
@@ -282,7 +284,7 @@ sys.addaudithook(observe)
  const waitAt={
   validate:'self.validate(data)',build:'os.chmod(target,0o755)',
   autosave:'self.check_inputs(inputs)',launch:'generated = os.path.join(self.toolchain.private_directory',
-  stage:'self.target.stage(generated',grant:'self.target.revalidate(self.publication_folders',
+  stage:'self.target.stage(generated',grant:'self.target.revalidate(self.publication_folders, self.may_write)',
   rename:'if may_rename is not None and not may_rename():'
  }[phase];
  const code=fs.readFileSync(script,'utf8');
@@ -326,14 +328,15 @@ sys.addaudithook(observe)
   onDidChangeWorkspaceFolders:disposable
  };
  const window={
-  showQuickPick:async items=>items[0],showInputBox:async()=>output,
+  showQuickPick:async items=>hooks.pick?hooks.pick(items):items[0],
+  showInputBox:async()=>hooks.input?hooks.input():output,
   showWarningMessage:async(title,opts,action)=>{
    confirmations.push(title);details.push(opts?.detail);
    return hooks.prompt?hooks.prompt(title,action):action;
   },
   showErrorMessage:async text=>{errors.push(text);},
   withProgress:async(_,fn)=>fn({report(){}},{onCancellationRequested:disposable}),
-  createTerminal({pty}){return {show(){pty.open({columns:100});}};},
+  createTerminal({pty}){return hooks.terminal={show(){pty.open({columns:100});}};},
   registerTerminalLinkProvider(provider){hooks.provider=provider;return disposable();},onDidCloseTerminal:disposable
  };
  const vscode={workspace,window,env:{uiKind:1},UIKind:{Desktop:1},Uri:{file:uri},RelativePattern:class{},
@@ -465,13 +468,14 @@ for(const phase of ['stage','grant','rename']){
  });
  test('an overlapping project revokes permission at '+phase,async t=>{
   const h=await commandFixture(t,phase);
+  const nested=path.join(h.f.root,'src','nested');
   await h.pause('build',()=>{
-   const nested=path.join(h.f.root,'src','nested');
    fs.mkdirSync(path.join(nested,'src'),{recursive:true});
    h.addFolder(nested);
   });
   assert.equal(fs.existsSync(h.output),false);
-  assert.match(h.messages.join(''),/cancelled/);
+  assert.match(h.messages.join(''),/cancelled.*overlap/i);
+  assert(h.messages.join('').includes(nested));
  });
  test('an unsaved entry change revokes replacement at '+phase,async t=>{
   const h=await commandFixture(t,phase);
@@ -662,4 +666,186 @@ test('an existing source alias is checked at the actual launch checkpoint',async
   fs.symlinkSync(path.join(h.f.root,'src'),path.join(sibling,'src'));
  },/overlap/);
  assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+function siblingProject(h,name){
+ const directory=path.join(h.f.directory,name);
+ fs.mkdirSync(path.join(directory,'src'),{recursive:true});
+ for(const file of [manifestName,sourceName])fs.copyFileSync(path.join(h.f.root,file),path.join(directory,file));
+ return directory;
+}
+function removableAlias(h,name){
+ const folder=siblingProject(h,name),alias=folder+'-alias';
+ fs.symlinkSync(folder,alias);
+ h.addFolder(alias);
+ return ()=>{
+  h.removeFolder(h.workspace.workspaceFolders.findIndex(item=>item.uri.fsPath===alias));
+  fs.renameSync(folder,folder+'-moved');
+ };
+}
+for(const choice of ['cancel','independent'])test('project picker revokes an older replacement even on '+choice,async t=>{
+ const h=await commandFixture(t,'rename'),alias=h.alias();
+ const next=siblingProject(h,'next'),other=siblingProject(h,'independent');
+ h.addFolder(other);
+ const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+ let observed=false;
+ await h.pause('build',async()=>{
+  retarget(alias,next);
+  h.hooks.pick=items=>{
+   observed=items.some(item=>item.project?.root===next);
+   return choice==='cancel'?undefined:items.find(item=>item.project?.root===other);
+  };
+  await h.commands.run('test');
+  retarget(alias,h.f.root);
+ });
+ assert(observed);
+ assert.equal(fs.existsSync(path.join(other,'started')),choice==='independent');
+ assert.equal(fs.statSync(h.output).ino,original);
+ assert.equal(state.history.retained,false);
+});
+test('a history-free diagnostic cannot revive after discovering another project at the same alias',async t=>{
+ const h=await commandFixture(t,'launch'),alias=h.alias();
+ const next=siblingProject(h,'next');
+ fs.writeFileSync(path.join(h.f.root,'diagnose'),'');
+ await h.commands.run('test');
+ assert.equal(h.commands.states.size,0);
+ const terminal=h.hooks.terminal;
+ const row=()=>h.messages.join('').split('\r\n').find(s=>s.startsWith('M')&&!s.startsWith('Mognitio'));
+ for(let i=0;i<200&&!row();i++)await wait(5);
+ assert(row());
+ const [link]=await h.hooks.provider.provideTerminalLinks({terminal,line:row()});
+ assert(link);
+ retarget(alias,next);
+ await h.commands.run('test');
+ assert(fs.existsSync(path.join(next,'started')));
+ retarget(alias,h.f.root);
+ let opened=false;
+ h.workspace.openTextDocument=async()=>{opened=true;throw Error('stale navigation');};
+ await h.hooks.provider.handleTerminalLink(link);
+ assert.equal(opened,false);
+ assert.match(h.confirmations.at(-1),/Run the command again/);
+});
+for(const event of ['none','before','after'])test('a late save notification cannot bless external contents, watcher '+event,async t=>{
+ const h=await commandFixture(t,'validate');
+ const doc=h.edit(sourceName,'editor version');
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Save the selected project inputs?'){
+   fs.writeFileSync(doc.uri.fsPath,doc.getText());doc.isDirty=false;
+   fs.writeFileSync(doc.uri.fsPath,'external contents');
+   if(event==='before')h.notify(sourceName);
+   h.hooks.saved(doc);
+   if(event==='after')h.notify(sourceName);
+   doc.save=()=>assert.fail('the editor already saved this document');
+  }
+  return title.startsWith('Project inputs changed')?undefined:action;
+ };
+ await h.commands.run('test');
+ assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert.equal(fs.readFileSync(doc.uri.fsPath,'utf8'),'external contents');
+});
+test('reselecting an output validates only the new path even if the first now exists',async t=>{
+ const h=await commandFixture(t,'grant'),second=path.join(h.f.directory,'second');
+ const choices=[h.output,second];
+ h.hooks.input=()=>choices.shift();
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Confirm Build Project'&&choices.length){
+   fs.writeFileSync(h.output,'other owner');
+   return 'Choose Another Path';
+  }
+  return action;
+ };
+ await h.commands.run('build');
+ assert.equal(fs.readFileSync(h.output,'utf8'),'other owner');
+ assert.deepEqual(h.errors,[]);
+ assert(fs.existsSync(second));
+});
+test('removing a folder during destination confirmation drops its dangling alias',async t=>{
+ const h=await commandFixture(t,'grant'),remove=removableAlias(h,'sibling');
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Confirm Build Project')remove();
+  return action;
+ };
+ await h.commands.run('build');
+ assert.deepEqual(h.errors,[]);
+ assert(fs.existsSync(h.output));
+});
+for(const phase of ['stage','grant','rename']){
+ test('successive folder removals preserve an independent build at '+phase,async t=>{
+  const h=await commandFixture(t,phase);
+  const first=removableAlias(h,'first'),second=removableAlias(h,'second');
+  await h.pause('build',()=>{first();second();});
+  assert(fs.existsSync(h.output),h.messages.join(''));
+  assert.doesNotMatch(h.messages.join(''),/cancelled/);
+ });
+ test('a protected addition survives a subsequent removal at '+phase,async t=>{
+  const h=await commandFixture(t,phase);
+  await h.pause('build',()=>{h.addFolder();h.removeFolder(1);});
+  assert(!fs.existsSync(h.output));
+  assert.match(h.messages.join(''),/protected/i);
+ });
+}
+test('a source overlap during compilation names the conflicting project in the terminal',async t=>{
+ const h=await commandFixture(t,'build');
+ const nested=path.join(h.f.root,'src','nested');
+ await h.pause('build',()=>{
+  fs.mkdirSync(path.join(nested,'src'),{recursive:true});
+  fs.copyFileSync(path.join(h.f.root,manifestName),path.join(nested,manifestName));
+  h.addFolder(nested);
+ });
+ assert(!fs.existsSync(h.output));assert(!fs.existsSync(h.staged));
+ const result=h.messages.join('');
+ assert.match(result,/cancelled/);assert.match(result,/overlap/i);
+ assert(result.includes(nested),result);
+});
+
+test('a project picker cannot restore a stale selection after a second picker observes an alias change',async t=>{
+ const h=await commandFixture(t,'validate'),alias=h.alias();
+ const next=siblingProject(h,'next');
+ h.hooks.pick=async items=>{
+  h.hooks.pick=()=>undefined;
+  retarget(alias,next);
+  try{await h.commands.run('test');}finally{retarget(alias,h.f.root);}
+  return items[0];
+ };
+ await h.commands.run('test');
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert.match(h.errors.join(''),/Workspace changed/);
+});
+test('a project picker invalidates history even when the changed folder has no manifest',async t=>{
+ const h=await commandFixture(t,'validate'),alias=h.alias();
+ const state=await priorBuild(h);
+ const next=path.join(h.f.directory,'empty');fs.mkdirSync(next);
+ retarget(alias,next);
+ await h.commands.run('test');
+ retarget(alias,h.f.root);
+ assert.match(h.errors.join(''),/mognitio.toml/);
+ assert(!state.history.retained);
+});
+test('reselecting an output still rejects a newly chosen protected destination',async t=>{
+ const h=await commandFixture(t,'grant'),protectedPath=path.join(h.f.root,'src','app');
+ const choices=[h.output,protectedPath];
+ h.hooks.input=()=>choices.shift();
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Confirm Build Project'&&choices.length){
+   fs.writeFileSync(h.output,'other owner');
+   return 'Choose Another Path';
+  }
+  return action;
+ };
+ await h.commands.run('build');
+ assert.equal(fs.readFileSync(h.output,'utf8'),'other owner');
+ assert(!fs.existsSync(protectedPath));
+ assert.match(h.errors.join(''),/protected/);
+});
+test('successive folder removals do not ignore an unresolved folder that is still open',async t=>{
+ const h=await commandFixture(t,'rename');
+ const remove=removableAlias(h,'first');
+ removableAlias(h,'second');
+ await h.pause('build',()=>{
+  remove();
+  fs.renameSync(path.join(h.f.directory,'second'),path.join(h.f.directory,'second-moved'));
+ });
+ assert(!fs.existsSync(h.output));
+ assert.match(h.messages.join(''),/protected.*resolve/i);
 });

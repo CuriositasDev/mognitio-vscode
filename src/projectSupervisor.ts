@@ -186,32 +186,36 @@ export class ProjectSupervisor {
         let allowed = false;
         try {allowed = !!this.hooks && (!this.hooks.beforeLaunch || this.hooks.beforeLaunch());} catch { /* Deny stale approvals. */ }
         void this.request('launch', {allowed}).catch(() => {});
-      } else if (message.type === 'commit') {
-        void (async () => {
-          let allowed = false;
-          try {allowed = !!this.hooks && (!this.hooks.beforeCommit || await this.hooks.beforeCommit());} catch { /* Deny stale approvals. */ }
-          if (this.ended) return;
-          this.commitGranted = allowed;
-          await this.request('commit', {allowed}).catch(() => {});
-        })();
       } else if (message.type === 'started') {
         this.hooks?.started?.();
       } else if (message.type === 'stream' && ['stdout', 'stderr'].includes(message.stream)) {
         this.hooks?.stream?.(message.stream, Buffer.from(message.bytes, 'base64'));
-      } else if (message.type === 'stage' || message.type === 'publication') {
-        void (async () => {
-          let decision: boolean | string[] = false;
-          const check = message.type === 'stage' ? this.hooks?.beforeStage : this.hooks?.beforePublication;
-          try {decision = await check?.() ?? false;} catch { /* Withhold permission. */ }
-          const allowed = Array.isArray(decision) || decision;
-          const workspaceFolders = Array.isArray(decision) ? decision : undefined;
-          if (!this.ended) await this.request(message.type, {allowed, workspaceFolders}).catch(() => {});
-        })();
+      } else if (message.type === 'stage' || message.type === 'publication' || message.type === 'commit') {
+        void this.authorizeOutput(message.type);
       } else if (message.type === 'published') {
         this.published = message.artifact;
         this.hooks?.published?.(message.artifact);
       }
     }
+  }
+
+  private async authorizeOutput(kind: 'stage' | 'publication' | 'commit'): Promise<void> {
+    let decision: boolean | string[] = false;
+    let error: string | undefined;
+    try {
+      if (kind === 'commit') decision = !!this.hooks && (!this.hooks.beforeCommit || await this.hooks.beforeCommit());
+      else {
+        const check = kind === 'stage' ? this.hooks?.beforeStage : this.hooks?.beforePublication;
+        decision = await check?.() ?? false;
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    if (this.ended) return;
+    const allowed = Array.isArray(decision) || decision === true;
+    const workspaceFolders = Array.isArray(decision) ? decision : undefined;
+    if (kind === 'commit') this.commitGranted = allowed;
+    await this.request(kind, {allowed, workspaceFolders, error}).catch(() => {});
   }
 
   private fail(error: Error): void {

@@ -11,9 +11,9 @@ const code = buildSync({
     .map(unit => 'export * from "./src/project'+unit+'";').join('\n')},
   bundle: true, platform: 'node', format: 'cjs', external: ['vscode'], write: false
 }).outputFiles[0].text;
-function load(workspace={}, window={}, other={}) {
+function load(workspace={}, window={}, other={}, dependencies={}) {
   const mod = new Module('project');
-  mod.require = name => name === 'vscode' ? {workspace,window,...other} : require(name);
+  mod.require = name => name === 'vscode' ? {workspace,window,...other} : dependencies[name] ?? require(name);
   mod._compile(code,'project.cjs');
   return mod.exports;
 }
@@ -29,9 +29,10 @@ async function fixture(t, names=['src/example.mgn','src/other.mgn']) {
   for (const name of names) {
     const file = path.join(root,name);
     if (name !== 'mognitio.toml') await fs.writeFile(file,'before');
-    docs.push({uri:uri(file),isDirty:true,isClosed:false,version:1,async save(){
+    docs.push({uri:uri(file),isDirty:true,isClosed:false,version:1,
+      getText(){return this.text ?? (name === 'mognitio.toml' ? toml('example') : 'after'+this.version);},async save(){
       saves.push(name);
-      await fs.writeFile(file,name === 'mognitio.toml' ? toml('example') : 'after'+this.version);
+      await fs.writeFile(file,this.getText());
       this.isDirty=false;
       return true;
     }});
@@ -197,7 +198,8 @@ test('Auto Save during confirmation skips the clean document and preserves its b
   let calls=0;
   f.window.showWarningMessage=async()=>{
     calls++;
-    await fs.writeFile(f.docs[1].uri.fsPath,'autosaved');
+    f.docs[1].text='autosaved';
+    await fs.writeFile(f.docs[1].uri.fsPath,f.docs[1].getText());
     f.docs[1].isDirty=false;
     return 'Save and Continue';
   };
@@ -290,4 +292,178 @@ test('a retargeted workspace alias cannot redirect the approved document save',a
   await fs.symlink(f.root,alias);
   history.observe(toml('example'));
   assert.deepEqual([history.args,history.previous(file)],[[],undefined]);
+});
+
+test('a delayed save notification cannot account for an external overwrite without a watcher event',async t=>{
+  const f=await fixture(t,['src/example.mgn']),name='src/example.mgn',file=f.docs[0].uri.fsPath;
+  const review=new f.api.InputReview();review.reset(await f.api.listInputs(f.root));
+  await fs.writeFile(file,'editor saved');
+  await fs.writeFile(file,'external contents');
+  await review.saved(name,file,'editor saved');
+  assert(review.changed);assert(!review.matches(await f.api.listInputs(f.root)));
+});
+test('a delayed save notification requires another confirmation before saving another input',async t=>{
+  const f=await fixture(t),review=f.state.review=new f.api.InputReview();
+  review.reset(await f.api.listInputs(f.root));
+  const first=f.docs[0];first.getText=()=> 'editor saved';
+  first.save=async function(){
+    f.saves.push('src/example.mgn');await fs.writeFile(this.uri.fsPath,'editor saved');
+    await fs.writeFile(this.uri.fsPath,'external contents');this.isDirty=false;
+    void review.saved('src/example.mgn',this.uri.fsPath,this.getText());return true;
+  };
+  let prompts=0,validated=false;
+  f.window.showWarningMessage=async(title,options,action)=>{f.prompts.push({title,...options,action});return ++prompts===1?action:undefined;};
+  await assert.rejects(f.prepare(async saved=>{if(saved)validated=true;}),/Operation cancelled/);
+  assert.equal(validated,false);assert.deepEqual(f.saves,['src/example.mgn']);
+  assert.match(f.prompts[1].title,/changed/);
+});
+test('Auto Save with a delayed notification and an external overwrite stops before the first explicit save',async t=>{
+  const f=await fixture(t),review=f.state.review=new f.api.InputReview();
+  review.reset(await f.api.listInputs(f.root));let prompts=0,validated=false;
+  f.docs[1].getText=()=> 'editor autosaved';
+  f.window.showWarningMessage=async(title,options,action)=>{
+    f.prompts.push({title,...options,action});if(++prompts!==1)return undefined;
+    await fs.writeFile(f.docs[1].uri.fsPath,'editor autosaved');
+    await fs.writeFile(f.docs[1].uri.fsPath,'external contents');f.docs[1].isDirty=false;
+    void review.saved('src/other.mgn',f.docs[1].uri.fsPath,f.docs[1].getText());return action;
+  };
+  await assert.rejects(f.prepare(async saved=>{if(saved)validated=true;}),f.api.Cancelled);
+  assert.equal(validated,false);assert.deepEqual(f.saves,[]);
+  assert.match(f.prompts[1].title,/changed/);
+});
+
+for(const order of ['watcher-first','save-first','watcher-during-read'])test('verified editor saves preserve '+order+' notification order',async t=>{
+  const f=await fixture(t,['src/example.mgn']),name='src/example.mgn',file=f.docs[0].uri.fsPath;
+  const review=new f.api.InputReview();review.reset(await f.api.listInputs(f.root));
+  await fs.writeFile(file,'editor saved');
+  if(order==='watcher-first')review.observe(name,file,false);
+  const saved=review.saved(name,file,'editor saved');
+  assert(review.changed);
+  if(order==='watcher-during-read')review.observe(name,file,false);
+  await saved;await review.settled();
+  if(order==='save-first')review.observe(name,file,false);
+  assert.equal(review.changed,false);assert(review.matches(await f.api.listInputs(f.root)));
+});
+for(const [label,text,bom] of [['LF','語😀\nnext',false],['CRLF','語😀\r\nnext',false],['BOM and CRLF','語😀\r\nnext',true]])
+test('stable saved-byte verification supports '+label,async t=>{
+  const f=await fixture(t,['src/example.mgn']),file=f.docs[0].uri.fsPath;
+  await fs.writeFile(file,Buffer.concat([bom?Buffer.from([0xef,0xbb,0xbf]):Buffer.alloc(0),Buffer.from(text)]));
+  assert.equal(await f.api.verifiedSave(file,text),f.api.stamp(await fs.lstat(file,{bigint:true})));
+});
+test('save verification rejects unsafe files, invalid UTF-8, and missing editor evidence',async t=>{
+  const f=await fixture(t,['src/example.mgn']),file=f.docs[0].uri.fsPath,other=path.join(f.root,'other');
+  await fs.writeFile(other,'editor');
+  await fs.unlink(file);await fs.symlink(other,file);assert.equal(await f.api.verifiedSave(file,'editor'),undefined);
+  await fs.unlink(file);await fs.link(other,file);assert.equal(await f.api.verifiedSave(file,'editor'),undefined);
+  await fs.unlink(file);await fs.writeFile(file,Buffer.from([0xff]));assert.equal(await f.api.verifiedSave(file,'editor'),undefined);
+  const review=new f.api.InputReview();review.reset(await f.api.listInputs(f.root));
+  await review.saved('src/example.mgn',file);assert(review.changed);
+});
+test('a stable-read race cannot account for bytes from a replaced input',async t=>{
+  for(const mode of ['rewrite','replace']){
+    const f=await fixture(t,['src/example.mgn']),file=f.docs[0].uri.fsPath;
+    await fs.writeFile(file,'editor');
+    const base=require('node:fs');
+    const api=load({}, {}, {}, {'node:fs':{...base,promises:{...fs,async open(name,...args){
+      const fd=await fs.open(name,...args);
+      if(name!==file)return fd;
+      return {stat:args=>fd.stat(args),close:()=>fd.close(),async readFile(...args){
+        const bytes=await fd.readFile(...args);
+        if(mode==='replace'){await fs.rename(file,file+'.old');await fs.writeFile(file,'editor');}
+        else await fs.writeFile(file,'external');
+        return bytes;
+      }};
+    }}}});
+    assert.equal(await api.verifiedSave(file,'editor'),undefined);
+  }
+});
+for(const order of ['watcher-first','save-first'])test('ordinary saves need no extra approval with '+order+' notifications',async t=>{
+  const f=await fixture(t),review=f.state.review=new f.api.InputReview();
+  review.reset(await f.api.listInputs(f.root));
+  for(const doc of f.docs){
+    const original=doc.save,name=path.relative(f.root,doc.uri.fsPath);doc.getText=()=> 'after'+doc.version;
+    doc.save=async function(){
+      const result=await original.call(this);
+      if(order==='watcher-first')review.observe(name,this.uri.fsPath,false);
+      await review.saved(name,this.uri.fsPath,this.getText());
+      if(order==='save-first')review.observe(name,this.uri.fsPath,false);
+      return result;
+    };
+  }
+  const inputs=await f.prepare();
+  assert.equal(inputs.files.get('src/example.mgn').toString(),'after1');
+  assert.deepEqual(f.saves,['src/example.mgn','src/other.mgn']);assert.equal(f.prompts.length,1);
+});
+for(const order of ['watcher-first','save-first'])test('verified Auto Save needs no extra approval with '+order+' notifications',async t=>{
+  const f=await fixture(t),review=f.state.review=new f.api.InputReview();review.reset(await f.api.listInputs(f.root));
+  for(const doc of f.docs)doc.getText=()=> 'after'+doc.version;
+  f.window.showWarningMessage=async(title,options,action)=>{
+    f.prompts.push({title,...options,action});assert.equal(f.prompts.length,1);
+    const doc=f.docs[1];await fs.writeFile(doc.uri.fsPath,doc.getText());doc.isDirty=false;
+    if(order==='watcher-first')review.observe('src/other.mgn',doc.uri.fsPath,false);
+    const saved=review.saved('src/other.mgn',doc.uri.fsPath,doc.getText());
+    if(order==='save-first'){await saved;review.observe('src/other.mgn',doc.uri.fsPath,false);}
+    return action;
+  };
+  const inputs=await f.prepare();assert.equal(inputs.files.get('src/other.mgn').toString(),'after1');
+  assert.deepEqual(f.saves,['src/example.mgn']);assert.equal(f.prompts.length,1);
+});
+
+test('a stale validation grant after Auto Save accounting blocks the next explicit save',async t=>{
+  const f=await fixture(t),review=f.state.review=new f.api.InputReview();review.reset(await f.api.listInputs(f.root));
+  let grant=true,validations=0;
+  const account=review.account.bind(review);
+  review.account=async(...args)=>{const value=await account(...args);if(args[0]==='src/other.mgn')grant=false;return value;};
+  f.window.showWarningMessage=async(title,options,action)=>{
+    f.prompts.push({title,...options,action});
+    if(f.prompts.length===1){
+      const doc=f.docs[1];await fs.writeFile(doc.uri.fsPath,doc.getText());doc.isDirty=false;
+      void review.saved('src/other.mgn',doc.uri.fsPath,doc.getText());
+    }
+    return action;
+  };
+  await assert.rejects(f.api.prepareInputs(f.state,()=>{},async()=>{
+    if(++validations>1)throw Error('Workspace changed during accounting');
+    return ()=>grant;
+  },0),/Workspace changed during accounting/);
+  assert.deepEqual(f.saves,[]);
+});
+test('notification evidence is reused without rereading an already verified editor save',async t=>{
+  const f=await fixture(t,['src/example.mgn']),file=f.docs[0].uri.fsPath,base=require('node:fs');let reads=0;
+  const api=load({}, {}, {}, {'node:fs':{...base,promises:{...fs,async open(name,...args){
+    if(name===file)reads++;return fs.open(name,...args);
+  }}}});
+  const review=new api.InputReview();review.reset(await api.listInputs(f.root));await fs.writeFile(file,'editor saved');
+  const expected=await review.saved('src/example.mgn',file,'editor saved');
+  assert(expected);assert.equal(reads,1);
+  assert.equal(await review.account('src/example.mgn',file,'editor saved',expected),expected);assert.equal(reads,1);
+  assert.equal(await review.account('src/example.mgn',file,'different editor snapshot',expected),undefined);assert.equal(reads,2);
+});
+test('pending asynchronous save evidence is exposed as changed until its bytes are verified',async t=>{
+  const f=await fixture(t,['src/example.mgn']),file=f.docs[0].uri.fsPath,base=require('node:fs');
+  let resume,entered=false;const held=new Promise(resolve=>{resume=resolve;});
+  const api=load({}, {}, {}, {'node:fs':{...base,promises:{...fs,async open(name,...args){
+    const fd=await fs.open(name,...args);if(name!==file)return fd;
+    return {stat:args=>fd.stat(args),close:()=>fd.close(),async readFile(...args){
+      const bytes=await fd.readFile(...args);entered=true;await held;return bytes;
+    }};
+  }}}});
+  const review=new api.InputReview();review.reset(await api.listInputs(f.root));await fs.writeFile(file,'editor saved');
+  const saved=review.saved('src/example.mgn',file,'editor saved');
+  while(!entered)await new Promise(resolve=>setTimeout(resolve,1));
+  assert(review.changed);assert(!review.matches(await api.listInputs(f.root)));
+  resume();await saved;await review.settled();assert.equal(review.changed,false);
+});
+
+for(const bom of [false,true])test('a normal editor save preserves CRLF'+(bom?' and UTF-8 BOM':'')+' without reconfirmation',async t=>{
+  const f=await fixture(t,['src/example.mgn']),review=f.state.review=new f.api.InputReview();
+  review.reset(await f.api.listInputs(f.root));const doc=f.docs[0],text='語😀\r\nnext';
+  const bytes=Buffer.concat([bom?Buffer.from([0xef,0xbb,0xbf]):Buffer.alloc(0),Buffer.from(text)]);
+  doc.getText=()=>text;
+  doc.save=async function(){
+    f.saves.push('src/example.mgn');await fs.writeFile(this.uri.fsPath,bytes);this.isDirty=false;
+    void review.saved('src/example.mgn',this.uri.fsPath,this.getText());return true;
+  };
+  const inputs=await f.prepare();assert(inputs.files.get('src/example.mgn').equals(bytes));
+  assert.equal(f.prompts.length,1);assert.deepEqual(f.saves,['src/example.mgn']);
 });

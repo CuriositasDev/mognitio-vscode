@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {lstatSync, realpathSync, statSync} from 'node:fs';
-import {documents, ProjectState} from './projectHistory';
+import {documents, ProjectState, verifiedSave} from './projectHistory';
 import {keyOf, listInputs, sameInputs, snapshot, stamp, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {}
@@ -40,6 +40,14 @@ function checkSaveTarget(state: ProjectState, item: Item, expected: string): voi
   }
 }
 
+async function accountSave(state: ProjectState, item: Item, expected: string): Promise<string | undefined> {
+  let text: string | undefined;
+  try {text = item.doc.getText();} catch {return;}
+  if (typeof text !== 'string') return;
+  return state.review ? state.review.account(item.name,item.doc.uri.fsPath,text,expected) :
+    verifiedSave(item.doc.uri.fsPath,text);
+}
+
 function unchanged(state: ProjectState, revision: number, items: Item[]): boolean {
   if (state.revision !== revision || state.review?.changed) return false;
   return dirty(state).every(now => items.some(old =>
@@ -63,6 +71,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const revision = state.revision;
       const items = dirty(state);
       let stamps = await listInputs(root);
+      await state.review?.settled();
       guard();
       if (state.review?.reset(stamps)) changed = true;
       if (items.some(i => !stamps.has(i.name))) throw new Error('An input is missing. Restore it or close the deleted document.');
@@ -80,9 +89,11 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const accounted = new Set<string>();
       for (const item of items) {
         let current: Map<string,string>;
+        let valid: (() => boolean) | undefined;
         for (;;) {
-          const valid = item.doc.isDirty ? await validate(false) : undefined;
+          valid = item.doc.isDirty ? await validate(false) : undefined;
           current = await listInputs(root);
+          await state.review?.settled();
           guard();
           if (!valid || valid()) break;
         }
@@ -92,22 +103,41 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         // Auto Save can finish for any approved document while a modal is open.
         for (const approved of items) {
           if (!approved.doc.isDirty && !accounted.has(approved.name) && current.has(approved.name)) {
-            stamps.set(approved.name, current.get(approved.name)!);
+            const verified = await accountSave(state,approved,current.get(approved.name)!);
+            await state.review?.settled();
+            guard();
+            if (!verified || verified !== current.get(approved.name) || !unchanged(state,revision,items) ||
+                approved.doc.isDirty || approved.doc.isClosed || approved.doc.version !== approved.version) {
+              changed = true; continue confirm;
+            }
+            stamps.set(approved.name,verified);
             accounted.add(approved.name);
             saved.add(approved.name);
           }
         }
+        if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version)) {
+          changed = true; continue confirm;
+        }
         if ((state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {changed = true; continue confirm;}
         if (!item.doc.isDirty) {saved.add(item.name); continue;}
         checkSaveTarget(state,item,stamps.get(item.name)!);
-        // Do not yield between the last document checks and save().
+        // Save accounting can yield after validation. Recheck its grant in the
+        // same extension-host turn as save(), after all document and path checks.
+        guard();
+        if (!valid?.()) {changed = true; continue confirm;}
         if (!await item.doc.save()) throw new Error('Save failed or was cancelled: ' + item.name);
         saved.add(item.name);
         accounted.add(item.name);
         guard();
         const after = await listInputs(root);
+        await state.review?.settled();
+        guard();
         if (!after.has(item.name)) throw new Error('The saved input disappeared: ' + item.name);
-        stamps.set(item.name, after.get(item.name)!);
+        const verified = await accountSave(state,item,after.get(item.name)!);
+        await state.review?.settled();
+        guard();
+        if (!verified || verified !== after.get(item.name)) {changed = true; continue confirm;}
+        stamps.set(item.name,verified);
         if ((state.review && !state.review.matches(after)) || !sameInputs(stamps,after) || !unchanged(state,revision,items) || item.doc.isDirty ||
             item.doc.isClosed || item.doc.version !== item.version) {
           changed = true; continue confirm;
@@ -115,9 +145,12 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         stamps = after;
       }
       const current = await validate(true);
+      await state.review?.settled();
       guard();
       if (state.revision !== revision || dirty(state).length) {changed = true; continue;}
       const latest = await listInputs(root);
+      await state.review?.settled();
+      guard();
       if (!sameInputs(stamps,latest)) {changed = true; continue;}
       const inputs = await snapshot(root, latest);
       guard();
