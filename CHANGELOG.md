@@ -8,6 +8,7 @@
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
 - Recheck save destinations, startup approvals and compiler links against project identity. Stop a pending build publication when the entry or protected folders change.
 - Keep cancellation responsive during CLI selection and startup. Distinguish confirmed publication from an unknown build result if the supervisor disconnects.
+- Update minimatch to 11.0.31 in the bundled language client and VSIX packaging tools. Preserve the license notices for its bundled dependencies.
 
 ## 0.2.2
 

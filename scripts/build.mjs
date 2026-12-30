@@ -1,6 +1,12 @@
 import { build } from 'esbuild';
 import { readFile, writeFile } from 'node:fs/promises';
-const result = await build({entryPoints:['src/extension.ts'],bundle:true,platform:'node',format:'cjs',target:'node20',external:['vscode'],outfile:'dist/extension.js',sourcemap:false,metafile:true});
+const result = await build({
+ entryPoints:['src/extension.ts'], bundle:true, platform:'node', format:'cjs', target:'node20',
+ external:['vscode'], outfile:'dist/extension.js', sourcemap:false, metafile:true,
+ // The default minimatch entry prebundles its dependencies. Use the raw
+ // export so their licenses remain visible to the notice generator below.
+ alias:{minimatch:'minimatch/raw'},
+});
 const packages = [...new Set(Object.keys(result.metafile.inputs).filter(p=>p.startsWith('node_modules/')).map(p=>{const s=p.split('/'); return s[1].startsWith('@') ? s.slice(1,3).join('/') : s[1];}))].sort();
 let notices = '# Third-party notices\n\nLicenses for dependencies included in the bundled extension.\n';
 for (const name of packages) {
