@@ -26,23 +26,35 @@ export function inputStamp(st: BigIntStats, tracking?: InputTracking): string {
   if (!st.isFile() || st.nlink !== 1n) throw new Error('Unsafe project input. Use regular files without links.');
   return stamp(st);
 }
+
+// An open source file can lose its last link during a save. Its bytes are
+// unusable, but the path itself still has to pass the usual checks.
+function descriptorStamp(st: BigIntStats, name: string, tracking?: InputTracking): string | undefined {
+  if (name !== manifest && st.isFile() && st.nlink === 0n) {
+    tracking?.observeInput?.(keyOf(st));
+    return;
+  }
+  return inputStamp(st,tracking);
+}
+
 export async function readInputFile(file: string, name: string, tracking?: Partial<ManifestTracking>, expected?: string) {
   try {
     const initial = inputStamp(await fs.lstat(file,{bigint:true}),tracking);
     if (expected !== undefined && initial !== expected) return;
     const fd = await fs.open(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (inputStamp(await fd.stat({bigint:true}),tracking) !== initial) return;
+      if (descriptorStamp(await fd.stat({bigint:true}),name,tracking) !== initial) return;
       // Register before yielding, even if a subsequent check rejects the read.
       const read = fd.readFile();
       if (name === manifest) tracking?.observeManifest?.(read.then(bytes => bytes.toString('utf8')));
       const bytes = await read;
-      const after = inputStamp(await fd.stat({bigint:true}),tracking);
+      const after = descriptorStamp(await fd.stat({bigint:true}),name,tracking);
       const current = inputStamp(await fs.lstat(file,{bigint:true}),tracking);
       if (initial === after && after === current) return {bytes,identity:initial};
     } finally {await fd.close();}
   } catch (error) {
     if (name === manifest) tracking?.manifestUnavailable?.();
+    else if (missing(error)) return;
     throw error;
   }
 }
@@ -241,6 +253,11 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
   return {projects,problems,observed,current};
 }
 
+// Only a known change to a project input can be resolved by fresh consent.
+export class InputsChanged extends Error {
+  constructor(readonly paths: string[]) {super('Project inputs changed. Retry the command.');}
+}
+
 export async function listInputs(root: string, tracking?: InputTracking): Promise<Map<string,string>> {
   return (await inspectInputs(root,tracking)).stamps;
 }
@@ -267,7 +284,14 @@ export async function inspectInputs(root: string, tracking?: InputTracking) {
       const child = path.join(name, entry.name);
       if (entry.isSymbolicLink()) throw new Error('Remove the link from the source tree: ' + child);
       if (entry.isDirectory()) await visit(child);
-      else if (entry.name.endsWith('.mgn')) await add(child);
+      else if (entry.name.endsWith('.mgn')) {
+        try {await add(child);}
+        catch (error) {
+          // The directory listing saw this source even if it is already gone.
+          if (missing(error)) throw new InputsChanged([child]);
+          throw error;
+        }
+      }
     }
   };
   try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
@@ -291,13 +315,20 @@ export async function inspectInputs(root: string, tracking?: InputTracking) {
 export function sameInputs(a: Map<string,string>, b: Map<string,string>): boolean {
   return a.size === b.size && [...a].every(([file, value]) => b.get(file) === value);
 }
+
+export function* changedPaths(before: Map<string,string>, current: Map<string,string>) {
+  for (const [name,value] of before) if (current.get(name) !== value) yield name;
+  for (const name of current.keys()) if (!before.has(name)) yield name;
+}
+
 export async function snapshot(root: string, stamps: Map<string,string>, tracking: ManifestTracking): Promise<Inputs> {
   const files = new Map<string,Buffer>();
   for (const [name, expected] of stamps) {
     const observed = await readInputFile(path.join(root,name),name,tracking,expected);
-    if (!observed) throw new Error('Changed input: ' + name);
+    if (!observed) throw new InputsChanged([name]);
     files.set(name,observed.bytes);
   }
-  if (!sameInputs(stamps, await listInputs(root,tracking))) throw new Error('Project inputs changed. Retry the command.');
+  const current = await listInputs(root,tracking);
+  if (!sameInputs(stamps,current)) throw new InputsChanged([...changedPaths(stamps,current)]);
   return {files, stamps};
 }

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type {ProjectState} from './projectHistory';
 import {documents, verifiedSave} from './projectInputs';
-import {inspectInputs, sameRoot, listInputs, matchesInput, relativeInput, sameInputs, snapshot, type Inputs} from './projectContext';
+import {InputsChanged, inspectInputs, sameRoot, listInputs, matchesInput, relativeInput, sameInputs, snapshot, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {
   constructor() {super('Operation cancelled.');}
@@ -198,10 +198,11 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
   saved = state.review?.savedNames ?? new Set<string>()): Promise<Inputs & {current: () => boolean}> {
   const root = state.project.root;
   let changed = initialRevision !== state.revision;
-  try {
-    // A new pass always discards the preceding approval, even when an editor
-    // participant saved the new revision and no documents remain dirty.
-    for (;;) {
+  let interrupted = 0;
+  // A new pass always discards the preceding approval, even when an editor
+  // participant saved the new revision and no documents remain dirty.
+  for (;;) {
+    try {
       guard();
       const revision = state.revision;
       const items = dirtyInputs(state);
@@ -228,6 +229,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
           'If inputs change, further saves and execution will wait for confirmation.'].join('\n\n');
         chosen(await vscode.window.showWarningMessage(changed ? 'Project inputs changed. Review before continuing.' :
           'Save the selected project inputs?', {modal:true, detail}, action));
+        interrupted = 0;
       }
       guard();
       if (!await batch.save(validate)) {changed = true; continue;}
@@ -249,9 +251,15 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       if (state.review?.changed) {changed = true; continue;}
       if (!current()) continue;
       return {...inputs,current};
+    } catch (e) {
+      // Bound automatic rescans if the tree never settles enough to prompt.
+      if (e instanceof InputsChanged && ++interrupted < maxSaveChecks) {
+        for (const name of e.paths) state.review?.record(name);
+        changed = true;
+        continue;
+      }
+      if (e instanceof Cancelled) throw e;
+      throw new Error(String(e) + '\n' + report(saved,remaining(state)));
     }
-  } catch (e) {
-    if (e instanceof Cancelled) throw e;
-    throw new Error(String(e) + '\n' + report(saved,remaining(state)));
   }
 }

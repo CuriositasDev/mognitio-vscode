@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
-import {currentInput, editorStamp, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
+import {changedPaths, currentInput, editorStamp, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
 
 export function documents(project: Project, review?: InputReview): Map<string, vscode.TextDocument> {
   const result = new Map<string, vscode.TextDocument>();
@@ -98,11 +98,7 @@ export class InputReview {
   }
 
   compare(before: Map<string,string>, current: Map<string,string>): void {
-    for (const name of before.keys()) if (!current.has(name)) this.record(name);
-    for (const [name,value] of current) {
-      if (!before.has(name)) this.record(name);
-      else if (before.get(name) !== value) this.record(name,value);
-    }
+    for (const name of changedPaths(before,current)) this.record(name,before.has(name) ? current.get(name) : undefined);
   }
 
   observe(name: string, file: string, event: 'create' | 'change' | 'delete' = 'change'): string | undefined {

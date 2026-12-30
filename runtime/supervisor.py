@@ -343,6 +343,14 @@ class Supervisor:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError('Unsafe project input.')
 
+    def check_descriptor(self, name, info):
+        # A source replaced or removed after open can lose its last link.
+        # Reject an unsafe successor before requesting a fresh snapshot.
+        if name != 'mognitio.toml' and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+            self.require_input(os.lstat(os.path.join(self.root, name)))
+            raise InputsChanged('The project inputs changed.', [name])
+        self.require_input(info)
+
     @contextmanager
     def open_input(self, name):
         # Both entry validation and the subsequent byte comparison can be
@@ -352,7 +360,7 @@ class Supervisor:
             fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, 'rb') as stream:
                 before = os.fstat(fd)
-                self.require_input(before)
+                self.check_descriptor(name, before)
                 yield stream, before
         except OSError as error:
             if name != 'mognitio.toml':
@@ -602,7 +610,7 @@ class Supervisor:
                 if name == 'mognitio.toml' and self.expected_entry and content != raw:
                     self.compare_entry(content, self.expected_entry)
                 after = os.fstat(stream.fileno())
-                self.require_input(after)
+                self.check_descriptor(name, after)
                 current = os.lstat(filename)
                 self.require_input(current)
             stamp = lambda item: (item.st_dev,item.st_ino,item.st_mode,item.st_nlink,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
