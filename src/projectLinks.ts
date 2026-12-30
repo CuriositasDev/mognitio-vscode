@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
 import {constants} from 'node:fs';
-import {listInputs} from './projectContext';
+import {keyOf, listInputs, stamp} from './projectContext';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {CompilerLocation, SourceSpan, digest, fragments, parseCompilerDiagnostics} from './projectLinkData';
@@ -17,8 +17,6 @@ interface Result {
   reason?: string; timer?: ReturnType<typeof setTimeout>;
 }
 interface Link extends vscode.TerminalLink {terminal: vscode.Terminal; key: string; generation: number}
-const fileIdentity = (s: import('node:fs').BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
-const rootIdentity = (s: import('node:fs').BigIntStats) => [s.dev, s.ino].join(':');
 const editorText = (bytes: Buffer) => new TextDecoder('utf-8', {fatal: true}).decode(bytes);
 
 /** Result terminals alone own links; neither raw output nor restored history does. */
@@ -46,29 +44,30 @@ export class ProjectLinks implements vscode.Disposable {
   }
 
   attach(terminal: vscode.Terminal, root: string, stderr: string, inputs: ReadonlyMap<string, Buffer>,
-         write: (text: string) => void, cols: number | undefined, valid: () => boolean, workspaceRoot?: string): void {
+         write: (text: string) => void, cols: number | undefined, valid: () => boolean, workspaceRoot: string | undefined,
+         launch: {key: string; stamps: ReadonlyMap<string, string>}): void {
     this.close(terminal);
     if (this.disposed || !vscode.workspace.isTrusted || !valid()) return;
     const state: Result = {terminal, id: randomBytes(5).toString('hex'), generation: 0,
-      root: path.resolve(root), valid, write, cols, rows: new Map(), watchers: [], ascii: false, pendingUris: new Set(),
+      root: path.resolve(root), rootIdentity: launch.key, valid, write, cols, rows: new Map(), watchers: [], ascii: false, pendingUris: new Set(),
       workspaceRoot: path.resolve(workspaceRoot ?? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root))?.uri.fsPath ?? root)};
     this.results.set(terminal, state);
     // Subscribe before the first asynchronous observation, including attachment initialization.
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(state.root!), '**/*'));
     state.watchers.push(watcher, watcher.onDidChange(uri => this.diskChanged(state, uri)),
       watcher.onDidCreate(uri => this.diskChanged(state, uri)), watcher.onDidDelete(uri => this.diskChanged(state, uri)));
-    void this.initialize(state, stderr, inputs).catch(() => this.retire(state, 'The compiler inputs could not be verified.'));
+    void this.initialize(state, stderr, inputs, new Map(launch.stamps)).catch(() => this.retire(state, 'The compiler inputs could not be verified.'));
   }
 
-  private async initialize(state: Result, stderr: string, inputs: ReadonlyMap<string, Buffer>): Promise<void> {
+  private async initialize(state: Result, stderr: string, inputs: ReadonlyMap<string, Buffer>,
+                           expected: ReadonlyMap<string, string>): Promise<void> {
     const targets = parseCompilerDiagnostics(stderr, inputs);
     if (!targets.length) {this.close(state.terminal); return;}
     const root = state.root!;
-    const rootStat = await fs.lstat(root, {bigint: true});
-    if (!this.current(state) || !rootStat.isDirectory() || rootStat.isSymbolicLink() || await fs.realpath(root) !== root) {
-      this.retire(state, 'The project identity changed.'); return;
+    if (expected.size !== inputs.size || [...inputs.keys()].some(name => !expected.has(name))) {
+      this.retire(state, 'The launch input identities could not be verified.'); return;
     }
-    state.rootIdentity = rootIdentity(rootStat);
+    if (!await this.checkProject(state)) return;
     const records: Input[] = [];
     for (const [name, original] of inputs) {
       if (path.isAbsolute(name) || (path.sep === '\\' && name.includes('\\')) || name.split('/').some(p => !p || p === '.' || p === '..')) {
@@ -76,7 +75,7 @@ export class ProjectLinks implements vscode.Disposable {
       }
       const observed = await this.readInput(root, name);
       if (!this.current(state)) return;
-      if (observed.hash !== digest(original)) {this.retire(state, 'The compiler inputs changed.'); return;}
+      if (observed.identity !== expected.get(name) || observed.hash !== digest(original)) {this.retire(state, 'The compiler inputs changed.'); return;}
       records.push(observed);
     }
     if (!this.current(state)) return;
@@ -111,8 +110,8 @@ export class ProjectLinks implements vscode.Disposable {
       if (!before.isFile() || before.nlink !== 1n) throw Error('Unsafe input');
       const bytes = await file.readFile();
       const after = await fs.lstat(current, {bigint:true});
-      if (after.isSymbolicLink() || fileIdentity(before) !== fileIdentity(after)) throw Error('Changed input');
-      return {name, identity: fileIdentity(after), hash: digest(bytes), textHash: digest(editorText(bytes))};
+      if (after.isSymbolicLink() || stamp(before) !== stamp(after)) throw Error('Changed input');
+      return {name, identity: stamp(after), hash: digest(bytes), textHash: digest(editorText(bytes))};
     } finally {await file.close();}
   }
 
@@ -153,12 +152,30 @@ export class ProjectLinks implements vscode.Disposable {
     return true;
   }
 
+  private async checkProject(state: Result): Promise<boolean> {
+    if (!this.current(state) || !state.root || !state.workspaceRoot) return false;
+    const root = state.root, workspaceRoot = state.workspaceRoot, expected = state.rootIdentity;
+    const rootStat = await fs.lstat(root, {bigint: true});
+    if (!this.current(state)) return false;
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || keyOf(rootStat) !== expected ||
+        await fs.realpath(root) !== root) throw Error('Changed launch root');
+    if (!this.current(state)) return false;
+    // A document with the workspace URI is reusable only while that alias still
+    // belongs to the launched project, even when another project has equal bytes.
+    const resolved = await fs.realpath(workspaceRoot);
+    if (!this.current(state)) return false;
+    if (resolved !== root) throw Error('Changed workspace alias');
+    const workspaceStat = await fs.stat(workspaceRoot, {bigint: true});
+    if (!this.current(state)) return false;
+    if (!workspaceStat.isDirectory() || keyOf(workspaceStat) !== expected) throw Error('Changed workspace project');
+    return this.current(state);
+  }
+
   private async check(state: Result): Promise<boolean> {
     if (!this.current(state) || !state.root || !state.inputs) return false;
     try {
-      const root = state.root, rootStat = await fs.lstat(root, {bigint: true});
-      if (!this.current(state)) return false;
-      if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootIdentity(rootStat) !== state.rootIdentity || await fs.realpath(root) !== root) throw Error('Changed root');
+      const root = state.root;
+      if (!await this.checkProject(state)) return false;
       const names = await listInputs(root);
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
         throw Error('Changed source set');
@@ -173,7 +190,7 @@ export class ProjectLinks implements vscode.Disposable {
               digest(document.getText()) !== record.textHash) throw Error('Changed document');
         }
       }
-      return this.current(state);
+      return await this.checkProject(state);
     } catch {this.retire(state, 'The project inputs no longer match this result.'); return false;}
   }
 
