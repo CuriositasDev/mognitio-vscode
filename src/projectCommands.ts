@@ -96,7 +96,7 @@ export class ProjectCommands {
 
   resultLinks(): ProjectLinks {
     return this.links ??= new ProjectLinks((root,folder,key,failure) => this.lostRoot({root,folder,key},failure),
-      (folder,key) => this.manifestFor(folder,key), () => this.inspectWorkspace(), this.observeInput);
+      (folder,key) => this.observerFor(folder,key), () => this.inspectWorkspace(), this.observeInput);
   }
 
   checkWorkspace(project: Project): void {
@@ -131,10 +131,12 @@ export class ProjectCommands {
     }
   }
 
-  manifestFor(folder: string, key = this.roots.get(folder)?.key) {
+  private observerFor(folder: string, key = this.roots.get(folder)?.key) {
     const state = key && this.states.get(key);
-    if (state && state.project.folder === folder && !state.disposed) return state.observeManifest;
+    if (state && state.project.folder === folder && !state.disposed) return state;
   }
+
+  manifestFor(folder: string) {return this.observerFor(folder)?.observeManifest;}
 
   private drop(state: ProjectState): void {
     if (this.states.get(state.project.key) === state) this.states.delete(state.project.key);

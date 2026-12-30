@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
+import {watch, type FSWatcher} from 'node:fs';
 import {changedPaths, currentInput, editorStamp, type InputsChanged, manifest, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
 
 export type DiskEvent = 'change' | 'create' | 'delete';
@@ -81,12 +82,41 @@ export class InputReview {
   private pending = new Set<Promise<unknown>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
+  private directories: Map<string,FSWatcher> | undefined = new Map();
 
   // An explicit undefined remembers a draft outside this project. An alias
   // can move a draft in either direction, even as Auto Save makes it clean.
   readonly drafts = new Map<vscode.TextDocument,string | undefined>();
   readonly savedNames = new Set<string>();
   constructor(private readonly tracking?: ManifestTracking & {project?: Project}) {}
+
+  // A folder event can overtake the end of the initial walk. Preserve the
+  // first observation of each input even while siblings are still being read.
+  readonly listed = (name: string, value: string): void => {
+    if (!this.initialStamps.has(name) && !this.initialScans.some(scan => scan.absent(name))) {
+      this.initialStamps.set(name,value);
+    }
+  };
+
+  // VS Code may report only the parent. Watch newly seen directories before
+  // reading them, until the supervisor takes over or the review ends.
+  readonly watchDirectory = (dir: string, name: string): void => {
+    if (!this.directories) return;
+    this.directories.get(dir)?.close();
+    const watcher = watch(dir,{persistent:false},(event,child) => {
+      if (this.directories?.get(dir) !== watcher) return;
+      if (!child) this.record(name + path.sep);
+      else if (event === 'rename') notifyInputs(vscode.Uri.file(path.join(dir,child)),'create');
+    });
+    watcher.on('error',() => this.record(name + path.sep));
+    this.directories.set(dir,watcher);
+  };
+
+  dispose(): void {
+    if (!this.directories) return;
+    for (const watcher of this.directories.values()) watcher.close();
+    this.directories = undefined;
+  }
 
   // Capture the actual destination synchronously. The workspace alias may
   // point back at the selected project by the time a byte read completes.

@@ -10,7 +10,14 @@ const moduleObject=new Module(__filename);moduleObject._compile(apiCode,__filena
 const {ProjectSupervisor}=moduleObject.exports;
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let number=0;
-async function fixture(t,program){
+function disableSourceWatch(directory){
+ const script=path.join(directory,'runtime/supervisor.py');
+ const code=fs.readFileSync(script,'utf8');
+ const call='self.libc.inotify_add_watch(fd, os.fsencode(path), mask)';
+ assert(code.includes(call));
+ fs.writeFileSync(script,code.replace(call,'-1'));
+}
+async function fixture(t,program,setup){
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mognitio-supervisor-test-'));
  const root=path.join(directory,'project');fs.mkdirSync(root);fs.mkdirSync(path.join(root,'src'));
  fs.writeFileSync(path.join(root,'mognitio.toml'),'[project]\nname="demo"\nroot_namespace="Demo"\n');
@@ -21,6 +28,7 @@ async function fixture(t,program){
  // The lifecycle fixture replaces only the artifact adapter; all transport,
  // process ownership, cancellation and verification logic is production code.
  fs.writeFileSync(path.join(runtime,'artifacts.py'),`import os\nclass Toolchain:\n def __init__(self,cli_path,workspace_folders):\n  self.executable=cli_path;self.private_directory=os.path.dirname(cli_path)\n def describe(self):return {'selected':self.executable,'distribution':self.private_directory,'version':'1.9.0','build':'fixture','identity':{}}\n def revalidate(self):pass\n def close(self):pass\nclass OutputTarget:pass\n`);
+ setup?.(directory);
  const supervisors=[];
  const supervisor=new ProjectSupervisor(directory,root,'test_'+process.pid+'_'+(++number));
  supervisors.push(supervisor);
@@ -295,7 +303,7 @@ sys.addaudithook(observe)
  const script=phase==='rename'?publication:path.join(f.directory,['build','consume'].includes(phase)?'cli':'runtime/supervisor.py');
  const waitAt={
   saveCheck:'self.validate(data)',preflight:'self.validate(data)',compare:'content = stream.read()',validate:'self.validate(data)',build:'os.chmod(target,0o755)',
-  consume:'os.chmod(target,0o755)',monitor:'fd = self.libc.inotify_init1(',
+  consume:'os.chmod(target,0o755)',monitor:'fd = self.libc.inotify_init1(',approved:'self.check_cancelled()',
   walk:'if any(os.path.islink(os.path.join(parent, name))',finalScan:'self.check_inputs(inputs, launch_stamps)',
   sourceOpen:'before = os.fstat(fd)',sourceRead:'content = stream.read()',
   autosave:'changed_paths = []',launch:'generated = os.path.join(self.toolchain.private_directory',
@@ -304,7 +312,7 @@ sys.addaudithook(observe)
  }[phase];
  const code=fs.readFileSync(script,'utf8');
  const offset=phase==='rename'?code.indexOf('if self.previous is None:',code.indexOf('def publish(')):
-   phase==='preflight'?code.indexOf('def execute('):0;
+   ['preflight','approved'].includes(phase)?code.indexOf('def execute('):0;
  const start=code.indexOf(waitAt,offset);
  assert(start>=0);
  const indent=code.slice(code.lastIndexOf('\n',start)+1,start);
@@ -414,7 +422,7 @@ os.open = test_open
  const mod=new Module(__filename);
  // The platform parser has separate tests. Keep this fixture independent
  // of the release fields on the machine running the Linux process tests.
- const localFs={...fs,lstatSync:(...args)=>(hooks.lstatSync??fs.lstatSync)(...args),
+ const localFs={...fs,watch:(...args)=>(hooks.watch??fs.watch)(...args),lstatSync:(...args)=>(hooks.lstatSync??fs.lstatSync)(...args),
   promises:{...fs.promises,async realpath(file,...args){
   const resolved=await fs.promises.realpath(file,...args);
   await hooks.resolved?.(file);
@@ -1920,6 +1928,126 @@ for(const mode of ['folder','source','note'])test('Build observes silent arrival
  assert(state.history.previous(h.output));
 });
 
+// The editor can report the empty directory before its first file exists.
+for(const mode of ['editor','silent','nested','note','review'])test('new directory after inspection, '+mode,async t=>{
+ const review=mode==='review',note=mode==='note';
+ const name='src/generated/'+(mode==='nested'?'child/':'')+(note?'notes.txt':'helper.mgn');
+ const h=await commandFixture(t,review?'saveCheck':'consume',name);
+ const state=await priorBuild(h),before=fs.statSync(h.output).ino;
+ const draft=review&&h.edit(sourceName,'draft'),file=path.join(h.f.root,name);
+ const active=new Set();
+ let watching=false;
+ h.hooks.watch=(...args)=>{
+  const watcher=fs.watch(...args);
+  active.add(watcher);
+  return watcher.on('close',()=>active.delete(watcher));
+ };
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ h.messages.length=0;
+ await h.pause(review?'test':'build',async()=>{
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  if(mode!=='silent')h.hooks.created('src/generated',h.f.root);
+  await state.settled();
+  watching=active.size>0;
+  fs.writeFileSync(file,'intermediate');
+  if(!review)await consumeIntermediate(h);
+  fs.unlinkSync(file);
+ });
+ assert.equal(fs.statSync(h.output).ino===before,!note);
+ assert(state.history.previous(h.output));
+ if(review){
+  assert(draft.isDirty);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(watching);
+  assert.equal(active.size,0);
+  assert.match(h.details.at(-1),/Temporary: src\/generated\/helper\.mgn/);
+  assert(!fs.existsSync(path.join(h.f.root,'started')));
+ }else assert.match(h.messages.join(''),note?/Built /:/cancelled.*inputs changed/i);
+});
+
+// A link from an earlier run may be the only observer. Compare the disk
+// listing to the active operation, not to the older terminal's inputs.
+for(const mode of ['added','removed','unchanged'])test('diagnostic scan shares current inputs, '+mode,async t=>{
+ const h=await commandFixture(t,'saveCheck'),state=await priorBuild(h);
+ const draft=h.edit(sourceName,h.f.inputs.get(sourceName).toString());
+ const link=await diagnosticLink(h,state,h.f.root),extra=path.join(h.f.root,'src/extra.mgn');
+ if(mode!=='added')fs.writeFileSync(extra,'extra');
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('test',async()=>{
+  if(mode==='added')fs.writeFileSync(extra,'extra');
+  if(mode==='removed')fs.unlinkSync(extra);
+  let scanned=false;
+  h.hooks.enumerate=()=>{scanned=true;};
+  await h.hooks.provider.handleTerminalLink(link);
+  h.hooks.enumerate=undefined;
+  assert(scanned);
+  if(mode==='added')fs.unlinkSync(extra);
+  if(mode==='removed')fs.writeFileSync(extra,'extra');
+ });
+ assert.equal(draft.isDirty,mode!=='unchanged');
+ assert.equal(fs.existsSync(path.join(h.f.root,'started')),mode==='unchanged');
+ if(mode!=='unchanged')assert.match(h.details.at(-1),/src\/extra\.mgn/);
+});
+
+for(const phase of ['monitor','approved'])test('prelaunch source arrival, '+phase,async t=>{
+ const h=await commandFixture(t,phase),dir=sourceLibrary(h);
+ const state=await priorBuild(h),before=fs.statSync(h.output).ino;
+ fs.appendFileSync(path.join(h.f.directory,'cli'),"\nwith open(target,'ab') as out: out.write(open('src/lib/extra.mgn','rb').read())\nos.unlink('src/lib/extra.mgn')\n");
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ h.messages.length=0;
+ await h.pause('build',()=>fs.writeFileSync(path.join(dir,'extra.mgn'),'intermediate'));
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert(state.history.previous(h.output));
+ assert.doesNotMatch(h.messages.join(''),/Exit code/);
+ assert.match(h.details.at(-1),/Added: src\/lib\/extra\.mgn/);
+});
+
+for(const command of ['test','run'])for(const mode of ['swap','unchanged','unavailable'])test('compiler source swap, '+command+' '+mode,async t=>{
+ const f=await fixture(t,[
+  "if sys.argv[1]!='build' and "+(mode==='swap'?'True':'False')+":",
+  " os.rename('src','away');os.mkdir('src')",
+  " open('src/demo.mgn','w').write('intermediate')",
+  " assert open('src/demo.mgn').read()=='intermediate'",
+  " os.unlink('src/demo.mgn');os.rmdir('src');os.rename('away','src')",
+  "print('mgn: src/demo.mgn:1:1: type: invalid value [bytes 0,1)',file=sys.stderr);sys.exit(1)"
+ ].join('\n'),mode==='unavailable'?disableSourceWatch:undefined);
+ let text='';
+ const result=await f.supervisor.execute({...f.options,command},{stream(_,data){text+=data.toString();}});
+ assert.equal(result.exitCode,1);
+ assert.match(text,/invalid value/);
+ assert.equal(result.confirmedStderr,mode==='unchanged'?text:undefined);
+});
+
+for(const phase of ['saveCheck','build'])test('delayed note notification, '+phase,async t=>{
+ const h=await commandFixture(t,phase);
+ if(phase==='saveCheck')h.edit(sourceName,'draft');
+ await h.pause('build',()=>{
+  const file=path.join(h.f.root,'src/notes.txt');
+  fs.writeFileSync(file,'notes');fs.unlinkSync(file);
+  h.hooks.created('src/notes.txt',h.f.root);
+ });
+ assert.match(h.messages.join(''),/Built /);
+ assert(!h.confirmations.some(title=>title.startsWith('Project inputs changed')));
+});
+
+test('already listed input in a replaced directory is modified',async t=>{
+ const h=await commandFixture(t,'validate'),dir=sourceLibrary(h);
+ fs.mkdirSync(path.join(dir,'z'));
+ h.hooks.enumerate=name=>{
+  if(name!==path.join(dir,'z'))return;
+  h.hooks.enumerate=undefined;
+  fs.renameSync(dir,path.join(h.f.directory,'old'));
+  fs.mkdirSync(path.join(dir,'z'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'helper.mgn'),'replacement');
+  h.hooks.created('src/lib',h.f.root);
+ };
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.commands.run('test');
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert.match(h.details.at(-1),/Modified: .*src\/lib\/helper\.mgn/);
+ assert.doesNotMatch(h.details.at(-1),/Added: .*src\/lib\/helper\.mgn/);
+});
+
 test('Build rechecks a silent addition queued during launch preparation',async t=>{
  const h=await commandFixture(t,'launch'),state=await priorBuild(h);
  const before=fs.statSync(h.output).ino;
@@ -1995,8 +2123,8 @@ test('Build checks source moves at the last rename even without editor events',a
 
 test('Build cancels before launch if a source directory cannot be monitored',async t=>{
  const h=await commandFixture(t,'validate'),state=await priorBuild(h);
- const before=fs.statSync(h.output).ino,script=path.join(h.f.directory,'runtime/supervisor.py');
- fs.writeFileSync(script,fs.readFileSync(script,'utf8').replace('self.libc.inotify_add_watch(fd, os.fsencode(path), mask)','-1'));
+ const before=fs.statSync(h.output).ino;
+ disableSourceWatch(h.f.directory);
  h.messages.length=0;
  await h.commands.run('build');
  assert.match(h.messages.join(''),/cancelled.*Cannot monitor source directory/i);
