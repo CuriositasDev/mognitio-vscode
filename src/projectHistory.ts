@@ -104,6 +104,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       }
       if (saved && this.review && !this.review.onSave(name,doc)) return;
       if (edited) {
+        this.review?.record(name);
         this.revision++;
         if (this.executing) this.executing.changed = true;
       }

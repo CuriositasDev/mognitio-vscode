@@ -165,7 +165,11 @@ test('declining save never calls a participant or validates execution',async t=>
 test('a cancelled second save reports both the saved and remaining files',async t=>{
   const f=await fixture(t);
   f.docs[1].save=async()=>false;
-  await assert.rejects(f.prepare(),/Saved: src\/example.mgn\nUnsaved: src\/other.mgn/);
+  await assert.rejects(f.prepare(),error=>{
+    assert(!(error instanceof f.api.Cancelled));
+    assert.match(error.message,/Saved: src\/example.mgn\nUnsaved: src\/other.mgn/);
+    return true;
+  });
   assert(!f.docs[0].isDirty && f.docs[1].isDirty);
 });
 test('a version change immediately before save invalidates the entire approval',async t=>{
@@ -189,7 +193,7 @@ for(const count of [1,2])test('an edit during standard save stops before the nex
     };
     return original.call(this);
   };
-  await assert.rejects(f.prepare(async saved=>assert(!saved)),/Operation cancelled/);
+  await assert.rejects(f.prepare(async saved=>assert(!saved)),f.api.Cancelled);
   assert.deepEqual(f.saves,['src/example.mgn']);
   assert.equal(await fs.readFile(f.docs[0].uri.fsPath,'utf8'),'after2');
 });
@@ -313,7 +317,8 @@ test('a delayed save notification requires another confirmation before saving an
   };
   let prompts=0,validated=false;
   f.window.showWarningMessage=async(title,options,action)=>{f.prompts.push({title,...options,action});return ++prompts===1?action:undefined;};
-  await assert.rejects(f.prepare(async saved=>{if(saved)validated=true;}),/Operation cancelled/);
+  await assert.rejects(f.prepare(async saved=>{if(saved)validated=true;}),f.api.Cancelled);
+  assert.match(f.prompts[1].detail,/Modified: src\/example\.mgn/);
   assert.equal(validated,false);assert.deepEqual(f.saves,['src/example.mgn']);
   assert.match(f.prompts[1].title,/changed/);
 });
@@ -330,6 +335,7 @@ test('Auto Save with a delayed notification and an external overwrite stops befo
   await assert.rejects(f.prepare(async saved=>{if(saved)validated=true;}),f.api.Cancelled);
   assert.equal(validated,false);assert.deepEqual(f.saves,[]);
   assert.match(f.prompts[1].title,/changed/);
+  assert.match(f.prompts[1].detail,/Modified: src\/other\.mgn/);
 });
 
 for(const order of ['watcher-first','save-first','watcher-during-read'])test('verified editor saves preserve '+order+' notification order',async t=>{

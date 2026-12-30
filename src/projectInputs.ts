@@ -29,8 +29,10 @@ export async function verifiedSave(file: string, text: string, tracking?: Manife
 // Watcher and editor save events can arrive in either order. A save accounts
 // for one exact file stamp, never for a later write to the same path.
 export class InputReview {
-  private changes = new Map<string,string | undefined>();
-  private requiresReview = false;
+  // A single observed stamp can still be explained by an editor save.
+  // An absent stamp means the change needs explicit review regardless.
+  private readonly changes = new Map<string,string | undefined>();
+  private readonly affected = new Map<string,boolean>();
   private moved?: string;
   private stamps?: Map<string,string>;
   private initialDrafts = new Map<string,string | undefined>();
@@ -92,13 +94,15 @@ export class InputReview {
   beginScan() {
     if (!this.stamps) return;
     const before = new Map(this.stamps);
-    return (current: Map<string,string>) => {
-      if (before.size !== current.size) this.requiresReview = true;
-      for (const [name,value] of current) {
-        if (!before.has(name)) this.requiresReview = true;
-        else if (before.get(name) !== value) this.record(name,value);
-      }
-    };
+    return (current: Map<string,string>) => this.compare(before,current);
+  }
+
+  compare(before: Map<string,string>, current: Map<string,string>): void {
+    for (const name of before.keys()) if (!current.has(name)) this.record(name);
+    for (const [name,value] of current) {
+      if (!before.has(name)) this.record(name);
+      else if (before.get(name) !== value) this.record(name,value);
+    }
   }
 
   observe(name: string, file: string, removed: boolean): string | undefined {
@@ -108,14 +112,13 @@ export class InputReview {
   }
   record(name: string, value?: string): void {
     const expected = this.stamps ? this.stamps.get(name) : this.proofs.get(name)?.value;
-    if (!value || value !== expected) {
-      if (this.changes.has(name) && this.changes.get(name) !== value) this.requiresReview = true;
-      this.changes.set(name,value);
-    }
+    if (value && value === expected) return;
+    if (this.changes.has(name) && this.changes.get(name) !== value) value = undefined;
+    this.changes.set(name,value);
   }
   saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {
     if (text === undefined) {
-      this.requiresReview = true;
+      this.record(name);
       return Promise.resolve(undefined);
     }
     const generation = this.generation;
@@ -124,7 +127,7 @@ export class InputReview {
       // A verified save may advance a stamp, but only a fresh confirmation
       // can admit a new input, even if it disappears before the next scan.
       const existing = this.stamps ? this.stamps.has(name) : this.initialDrafts.get(name) !== undefined;
-      if (!value || !existing) {this.requiresReview = true; return;}
+      if (!value || !existing) {this.record(name); return;}
       if (this.changes.get(name) === value) this.changes.delete(name);
       this.stamps?.set(name,value);
       this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
@@ -145,7 +148,7 @@ export class InputReview {
   async settled(): Promise<void> {
     while (this.pending.size) await Promise.all([...this.pending]);
   }
-  get changed(): boolean {return this.pending.size > 0 || this.requiresReview || this.changes.size > 0;}
+  get changed(): boolean {return this.pending.size > 0 || this.changes.size > 0;}
   matches(current: Map<string,string>): boolean {
     return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
   }
@@ -157,17 +160,34 @@ export class InputReview {
       for (const [name,before] of this.initialDrafts) {
         const after = this.proofs.get(name)?.value;
         const seen = current.get(name);
-        if (seen !== before && (!after || seen !== after)) this.requiresReview = true;
+        if (seen !== before && (!after || seen !== after)) this.record(name);
         if (after && seen === before) next.set(name,after);
       }
-      this.initialDrafts.clear();
+    } else this.compare(this.stamps,current);
+    // Reset the scan independently of the prompt. A retry can collect
+    // several observations before a stable batch is ready to show.
+    const changed = this.changed;
+    for (const name of this.changes.keys()) {
+      if (this.affected.has(name)) continue;
+      const existed = this.stamps?.has(name) ?? (this.initialDrafts.has(name) ?
+        this.initialDrafts.get(name) !== undefined : current.has(name));
+      this.affected.set(name,existed);
     }
-    const changed = !this.matches(current);
+    this.initialDrafts.clear();
     this.generation++;
     this.proofs.clear();
     this.stamps = next;
     this.changes.clear();
-    this.requiresReview = false;
     return changed;
+  }
+
+  takeChanges(current: Map<string,string>) {
+    const groups: Record<string,string[]> = {Added:[], Modified:[], Removed:[], Temporary:[]};
+    for (const [name,existed] of this.affected) {
+      const group = current.has(name) ? (existed ? 'Modified' : 'Added') : (existed ? 'Removed' : 'Temporary');
+      groups[group].push(name);
+    }
+    this.affected.clear();
+    return groups;
   }
 }

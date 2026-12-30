@@ -349,6 +349,7 @@ os.open = test_open
  };
  const notify=name=>{for(const fn of observers)fn(uri(path.join(f.root,name)));};
  hooks.saved=doc=>{for(const fn of saves)fn(doc);};
+ hooks.edited=document=>{for(const fn of active)fn({document,contentChanges:[{text:document.getText()}]});};
  const other=path.join(f.directory,'other'),output=path.join(other,'src','app');
  fs.mkdirSync(path.dirname(output),{recursive:true});
  const workspace={
@@ -367,8 +368,9 @@ os.open = test_open
    return hooks.prompt?hooks.prompt(title,action):action;
   },
   showErrorMessage:async text=>{errors.push(text);},
+  showInformationMessage:async text=>{hooks.information=text;},
   withProgress:async(_,fn)=>fn({report(){}},{onCancellationRequested:disposable}),
-  createTerminal({pty}){return hooks.terminal={show(){pty.open({columns:100});}};},
+  createTerminal({pty}){return hooks.terminal={show(){pty.open({columns:100});},close(){pty.close();}};},
   registerTerminalLinkProvider(provider){hooks.provider=provider;return disposable();},onDidCloseTerminal:disposable
  };
  const vscode={workspace,window,env:{uiKind:1},UIKind:{Desktop:1},Uri:{file:uri},RelativePattern:class{constructor(base){this.base=base;}},
@@ -416,7 +418,7 @@ os.open = test_open
   const document={uri:uri(file),isDirty:true,isClosed:false,version:2,getText:()=>text,
    async save(){fs.writeFileSync(file,text);this.isDirty=false;hooks.saved(this);return true;}};
   workspace.textDocuments.push(document);
-  for(const fn of active)fn({document,contentChanges:[{text}]});
+  hooks.edited(document);
   return document;
  };
  const addFolder=(root=other)=>{
@@ -693,6 +695,90 @@ for(const order of ['watcher first','save first','external rewrite']){
   else assert.equal(fs.readFileSync(log,'utf8'),'editor version');
  });
 }
+
+for(const notify of [false,true])test('reconfirmation identifies a rewrite after Auto Save, watcher='+notify,async t=>{
+ const h=await commandFixture(t,'validate'),doc=h.edit(sourceName,'editor version');
+ h.hooks.prompt=async(title,action)=>{
+  if(title==='Save the selected project inputs?'){
+   await doc.save();
+   await [...h.commands.states.values()][0].review.settled();
+   fs.writeFileSync(doc.uri.fsPath,'external contents');
+   if(notify)h.notify(sourceName);
+  }
+  return action;
+ };
+ await h.commands.run('test');
+ assert.deepEqual(h.errors,[]);
+ assert.equal(fs.readFileSync(path.join(h.f.root,'started'),'utf8'),'external contents');
+ assert.match(h.confirmations.at(-1),/^Project inputs changed/);
+ const detail=h.details.at(-1);
+ assert.match(detail,/Saved: src\/demo\.mgn\nUnsaved: none/);
+ assert.match(detail,/Modified: src\/demo\.mgn/);
+ assert.doesNotMatch(detail,/editor version|external contents/);
+});
+
+test('reconfirmation lists only changes since the last prompt, including unannounced additions and removals',async t=>{
+ const h=await commandFixture(t,'validate');
+ const file=name=>path.join(h.f.root,'src',name+'.mgn');
+ fs.writeFileSync(file('old'),'old');
+ const doc=h.edit(sourceName,'editor version');
+ const reviews=[];
+ h.hooks.prompt=async(title,action)=>{
+  if(title==='Save the selected project inputs?'){
+   await doc.save();
+   fs.unlinkSync(file('old'));
+   fs.writeFileSync(file('追加'),'first');
+   fs.writeFileSync(file('z,\nRemoved: example'),'second addition');
+  }else if(title.startsWith('Project inputs changed')){
+   reviews.push(h.details.at(-1));
+   if(reviews.length>1)return;
+   fs.writeFileSync(file('追加'),'second');
+  }
+  return action;
+ };
+ await h.commands.run('test');
+ assert.equal(reviews.length,2);
+ assert(reviews[0].includes('Added: "src/z,\\nRemoved: example.mgn", src/追加.mgn'));
+ assert.match(reviews[0],/Removed: src\/old\.mgn/);
+ assert.doesNotMatch(reviews[0],/Modified:/);
+ assert.match(reviews[1],/Modified: src\/追加\.mgn/);
+ assert.doesNotMatch(reviews[1],/Added:|Removed:/);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+for(const mode of ['complete','partial','closed'])test('cancelling after formatting preserves the save report, '+mode,async t=>{
+ const more=mode==='partial';
+ const h=await commandFixture(t,'validate'),doc=h.edit(sourceName,'draft');
+ if(more){
+  fs.writeFileSync(path.join(h.f.root,'src/other.mgn'),'original');
+  h.edit('src/other.mgn','later');
+ }
+ doc.save=async()=>{
+  doc.version++;
+  doc.getText=()=>'formatted';
+  h.hooks.edited(doc);
+  fs.writeFileSync(doc.uri.fsPath,doc.getText());
+  doc.isDirty=false;
+  h.hooks.saved(doc);
+  return true;
+ };
+ h.hooks.prompt=(title,action)=>{
+  if(!title.startsWith('Project inputs changed'))return action;
+  if(mode==='closed')h.hooks.terminal.close();
+ };
+ await h.commands.run('test');
+ assert.equal(fs.readFileSync(doc.uri.fsPath,'utf8'),'formatted');
+ if(more)assert.equal(fs.readFileSync(path.join(h.f.root,'src/other.mgn'),'utf8'),'original');
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ const output=mode==='closed'?h.hooks.information:h.messages.join('');
+ assert.match(output,/cancelled/);
+ assert.doesNotMatch(output,/failed|Error:|Exit code/);
+ assert.match(output,/Saved: src\/demo\.mgn/);
+ assert(output.includes('Unsaved: '+(more?'src/other.mgn':'none')));
+ assert.deepEqual(h.errors,[]);
+ assert.match(h.details.at(-1),/Modified: src\/demo\.mgn/);
+});
+
 test('a delayed unchanged manifest notification permits the approved replacement',async t=>{
  const h=await commandFixture(t,'rename');
  const state=await priorBuild(h),original=fs.statSync(h.output).ino;
@@ -1590,6 +1676,7 @@ for(const op of ['run','test','build'])for(const accept of [false,true]){
   const approvals=h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length;
   const executed=op==='build'?fs.statSync(h.output).ino!==old:fs.existsSync(path.join(h.f.root,'started'));
   assert.deepEqual({approvals,executed},{approvals:1,executed:accept});
+  assert.match(h.details.at(-1),/Temporary: src\/extra\.mgn/);
  });
 }
 
@@ -1818,6 +1905,7 @@ for(const trigger of ['folder','auto','neither'])for(const temporary of [true,fa
   assert(observed);
   assert.equal(fs.statSync(h.output).ino===before,temporary,'replacement after an input change requires consent');
   assert.equal(h.confirmations.some(m=>m.startsWith('Project inputs changed')),temporary);
+  if(temporary)assert.match(h.details.at(-1),/Temporary: src\/temporary\.mgn/);
   assert.equal(doc.isDirty,temporary&&trigger!=='auto');
  });
 }
@@ -2416,6 +2504,7 @@ for(const mode of ['test','run','build','watcher first','watcher late','existing
   const started=op==='build'?before!==fs.statSync(h.output).ino:fs.existsSync(path.join(h.f.root,'started'));
   assert.equal(started,existing);
   assert.equal(h.confirmations.some(m=>m.startsWith('Project inputs changed')),!existing);
+  if(!existing)assert.match(h.details.at(-1),/Added: src\/demo\.mgn/);
  });
 }
 

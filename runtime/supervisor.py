@@ -25,6 +25,12 @@ MAX_FRAME = 32 * 1024 * 1024
 CAPTURE = 1024 * 1024
 
 
+class InputsChanged(ValueError):
+    def __init__(self, message, paths):
+        super().__init__(message)
+        self.paths = paths
+
+
 class ManifestUnavailable(ValueError):
     pass
 
@@ -570,7 +576,7 @@ class Supervisor:
                 if name.endswith('.mgn'):
                     actual.add(os.path.relpath(os.path.join(parent, name), self.root))
         if expected != actual:
-            raise ValueError('The project input set changed.')
+            raise InputsChanged('The project input set changed.', sorted(expected ^ actual))
         for name, raw in inputs.items():
             if os.path.isabs(name) or '..' in name.split('/'):
                 raise ValueError('Invalid input snapshot path.')
@@ -586,7 +592,7 @@ class Supervisor:
                 self.require_input(current)
             stamp = lambda item: (item.st_dev,item.st_ino,item.st_mode,item.st_nlink,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
             if stamp(before) != stamp(after) or stamp(after) != stamp(current) or content != raw:
-                raise ValueError('The project inputs changed.')
+                raise InputsChanged('The project inputs changed.', [name])
 
     def checkpoint(self, kind):
         self.poll_control(0, lambda _: None)
@@ -666,7 +672,8 @@ class Supervisor:
                 return {'status': 'cancelled', 'error': self.cancel_reason, 'outputComplete': True}
             # Rechecking the workspace must not erase an input change that
             # only this process observed, even if the files are restored.
-            return {'status': 'retry', 'inputsChanged': input_error is not None, 'outputComplete': True}
+            return {'status': 'retry', 'inputsChanged': input_error is not None, 'outputComplete': True,
+                    'changedPaths': input_error.paths if isinstance(input_error, InputsChanged) else []}
         if input_error is not None:
             raise input_error
         outcome = self.run_child(argv, self.root, command)

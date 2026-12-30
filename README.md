@@ -86,7 +86,10 @@ editor diagnostics and CLI results may differ.
 Before running, review the unsaved manifest and source documents in the selected
 project. VS Code saves can include edits made during a save. If the extension
 detects a change, it stops before saving more files or running the command and
-asks you to review the inputs again. Cancelling leaves completed saves in place.
+asks you to review the inputs again. The prompt lists changes separately from
+completed saves. A file can appear under both **Saved** and **Modified** if
+another edit followed Auto Save. Continuing uses the files on disk after any
+remaining saves. Cancelling leaves completed saves in place.
 
 Each operation has its own terminal. Read the output and exit code together,
 since an application can return a nonzero exit code itself. Use the progress

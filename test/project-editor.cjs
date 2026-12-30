@@ -41,7 +41,12 @@ exports.run=async()=>{
   await command('workbench.action.terminal.clearSelection');
   const output=await v.env.clipboard.readText();
   console.log('Terminal',op,output.slice(-650));
-  assert.match(output,new RegExp('Exit code '+expect+'\\b'));
+  if(expect==='cancelled'){
+   assert.match(output,/cancelled/);
+   assert.match(output,/Saved: src\/demo\.mgn/);
+   assert.match(output,/Unsaved: none/);
+   assert.doesNotMatch(output,/failed|Error:|Exit code/);
+  }else assert.match(output,new RegExp('Exit code '+expect+'\\b'));
   return output;
  };
  const snippets=[
@@ -79,6 +84,13 @@ exports.run=async()=>{
   await command('workbench.action.files.revert');
   return;
  }
+ // A save participant changes the approved revision before it reaches disk.
+ await replace(source(5));
+ const format=v.workspace.onWillSaveTextDocument(event=>{
+  if(event.document===document)event.waitUntil(Promise.resolve([v.TextEdit.insert(new v.Position(0,0),'\n')]));
+ });
+ try{await invoke('test','cancelled');}finally{format.dispose();}
+ assert.equal(document.getText(),'\n'+source(5));
  await replace(source(4));
  assert.match(await invoke('test',5),/total=1 passed=0 failed=1/);
  await replace(source(5));

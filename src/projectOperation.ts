@@ -201,6 +201,7 @@ export class ProjectOperation {
     if (result.status === 'retry' && result.workspaceFolder && !this.removed(result.workspaceFolder,membership,workspaceFolders)) {
       throw new Error(result.error ?? 'Cannot verify a workspace folder.');
     }
+    for (const name of result.changedPaths ?? []) review.record(name);
     return {snapshot,tracking,result,revision:inputsChanged || result.inputsChanged ? -1 : prepared};
   }
 
@@ -264,6 +265,11 @@ export class ProjectOperation {
         return;
       }
       if (state.executing && approval.output) state.history.discard(approval.output.path);
+      if (error instanceof Cancelled && error.saveReport) {
+        if (terminal.available) {
+          for (const line of error.saveReport.split('\n')) terminal.note(line);
+        } else void vscode.window.showInformationMessage(error.message);
+      }
       terminal.finish({status:error instanceof Cancelled ? 'cancelled' : 'failed',
         error:error instanceof Cancelled ? undefined : String(error), outputComplete:true});
       throw error;

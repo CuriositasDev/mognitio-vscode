@@ -3,7 +3,11 @@ import type {ProjectState} from './projectHistory';
 import {documents, verifiedSave} from './projectInputs';
 import {inspectInputs, sameRoot, listInputs, matchesInput, relativeInput, sameInputs, snapshot, type Inputs} from './projectContext';
 
-export class Cancelled extends Error {}
+export class Cancelled extends Error {
+  constructor(readonly saveReport?: string) {
+    super(saveReport ? 'Operation cancelled.\n' + saveReport : 'Operation cancelled.');
+  }
+}
 export function chosen<T>(value: T | undefined): T {
   if (value === undefined) throw new Cancelled();
   return value;
@@ -81,31 +85,38 @@ class SaveBatch {
   private async accountClean(current: Map<string,string>): Promise<boolean> {
     const {state,items,stamps,saved,guard,accounted} = this;
     const {root} = state.project;
+    const retry = () => {
+      // Preserve even a transient difference without an extra comparison
+      // on the normal path through a batch of saves.
+      state.review?.compare(stamps,current);
+      return false;
+    };
     // An earlier item can finish while a later write is being verified.
     // Each successful iteration consumes one item from this approval.
     for (;;) {
       const approved = items.find(i => !i.doc.isDirty && !accounted.has(i.name));
       if (!approved) break;
-      if (approved.doc.isClosed || approved.doc.version !== approved.version) return false;
+      if (approved.doc.isClosed || approved.doc.version !== approved.version) return retry();
       const expected = current.get(approved.name);
-      if (!expected) return false;
+      if (!expected) return retry();
       const verified = await accountSave(state,approved);
-      if (!verified) return false;
+      if (!verified) return retry();
       if (verified !== expected) {
         // The scan can see the pre-save stamp immediately before Auto Save.
         // Only advance that exact stamp to a verified, still-current write.
         if (expected !== stamps.get(approved.name) ||
-            !matchesInput(root,approved.name,approved.doc.uri.fsPath,verified,state)) return false;
+            !matchesInput(root,approved.name,approved.doc.uri.fsPath,verified,state)) return retry();
         current.set(approved.name,verified);
       }
       await state.review?.settled();
       guard();
-      if (approved.doc.isDirty) return false;
+      if (approved.doc.isDirty) return retry();
       stamps.set(approved.name,verified);
       accounted.add(approved.name);
       saved.add(approved.name);
     }
-    return this.unchanged() && (!state.review || state.review.matches(current)) && sameInputs(stamps,current);
+    if (!this.unchanged() || (state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) return retry();
+    return true;
   }
 
   async save(validate: Validate): Promise<boolean> {
@@ -164,8 +175,19 @@ class SaveBatch {
   }
 }
 
+function names(files: string[]): string {
+  return files.map(name => /[,"\x00-\x1f]/.test(name) ? JSON.stringify(name) : name).join(', ') || 'none';
+}
+
 function report(saved: Set<string>, pending: string[]): string {
-  return 'Saved: ' + ([...saved].join(', ') || 'none') + '\nUnsaved: ' + (pending.join(', ') || 'none');
+  return 'Saved: ' + names([...saved]) + '\nUnsaved: ' + names(pending);
+}
+
+function changes(state: ProjectState, stamps: Map<string,string>): string {
+  const groups: Record<string,string[]> = state.review?.takeChanges(stamps) ?? {};
+  const lines = Object.entries(groups).filter(([,files]) => files.length)
+    .map(([kind,files]) => kind + ': ' + names(files.sort()));
+  return [...lines, 'The command will use the files on disk after any remaining saves.'].join('\n');
 }
 
 export async function prepareInputs(state: ProjectState, guard: () => void,
@@ -184,10 +206,10 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const stamps = await listInputs(root,state);
       await state.review?.settled();
       guard();
-      record?.(stamps);
       // Auto Save may have completed midway through enumeration. Collect
       // the list and stamps together again before resetting the review.
       if (items.some(i => !i.doc.isDirty)) {
+        record?.(stamps);
         if (revision !== state.revision) changed = true;
         continue;
       }
@@ -198,6 +220,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       if (items.length || changed) {
         const action = items.length ? 'Save and Continue' : 'Continue';
         const detail = [root, report(saved,items.map(i => i.name)),
+          ...(changed ? [changes(state,stamps)] : []),
           'Standard VS Code saves can include edits made during a save, including formatting. ' +
           'If inputs change, further saves and execution will wait for confirmation.'].join('\n\n');
         chosen(await vscode.window.showWarningMessage(changed ? 'Project inputs changed. Review before continuing.' :
@@ -212,7 +235,11 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       const latest = await listInputs(root,state);
       await state.review?.settled();
       guard();
-      if (!sameInputs(stamps,latest)) {changed = true; continue;}
+      if (!sameInputs(stamps,latest)) {
+        state.review?.compare(stamps,latest);
+        changed = true;
+        continue;
+      }
       const inputs = await snapshot(root,latest,state);
       guard();
       if (state.revision !== revision || dirtyInputs(state).length) {changed = true; continue;}
@@ -221,7 +248,10 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       return {...inputs,current};
     }
   } catch (e) {
-    if (e instanceof Cancelled && !saved.size) throw e;
-    throw new Error((e instanceof Cancelled ? 'Operation cancelled.' : String(e)) + '\n' + report(saved,remaining(state)));
+    if (e instanceof Cancelled) {
+      if (!saved.size) throw e;
+      throw new Cancelled(report(saved,remaining(state)));
+    }
+    throw new Error(String(e) + '\n' + report(saved,remaining(state)));
   }
 }
