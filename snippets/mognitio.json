@@ -1,0 +1,49 @@
+{
+  "Mognitio Main": {
+    "prefix": "mgn-main",
+    "body": [
+      "let main: Function(List<String>): Int = function(args: List<String>): Int {",
+      "\t${1:0}",
+      "};$0"
+    ]
+  },
+  "Mognitio Function (0)": {
+    "prefix": "mgn-fn0",
+    "body": [
+      "let ${1:two}: Function(): ${2:Int} = function(): $2 { ${3:2} };$0"
+    ]
+  },
+  "Mognitio Function (1)": {
+    "prefix": "mgn-fn1",
+    "body": [
+      "let ${1:keep}: Function(${2:String}): ${3:String} = function(${4:text}: $2): $3 { ${5:text} };$0"
+    ]
+  },
+  "Mognitio Function (2)": {
+    "prefix": "mgn-fn2",
+    "body": [
+      "let ${1:add}: Function(${2:Int}, ${3:Int}): ${4:Int} = function(${5:a}: $2, ${6:b}: $3): $4 { ${7:a + b} };$0"
+    ]
+  },
+  "Mognitio Product": {
+    "prefix": "mgn-product",
+    "body": [
+      "type ${1:Point} = product { ${2:x}: ${3:Int}; ${4:y}: ${5:Int}; };$0"
+    ]
+  },
+  "Mognitio Sum": {
+    "prefix": "mgn-sum",
+    "body": [
+      "type ${1:State} = sum { ${2:Empty}; ${3:Ready}(${4:Int}); };$0"
+    ]
+  },
+  "Mognitio Test": {
+    "prefix": "mgn-test",
+    "body": [
+      "@test",
+      "let ${1:addition}: Function(): Unit = function(): Unit {",
+      "\tassert ${2:true};",
+      "};$0"
+    ]
+  }
+}

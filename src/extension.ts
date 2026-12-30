@@ -2,9 +2,12 @@ import type { DocumentSelector } from 'vscode-languageclient/node';
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { promises as fs } from 'node:fs';
+import { ProjectCommands } from './projectCommands';
 import { Session } from './session';
 import { conflicts, contains, unsupportedEnvironment } from './policy';
 
+let projects: ProjectCommands | undefined;
+let languageActive = false;
 let sessions = new Map<string, Session>();
 let queue = Promise.resolve();
 let output: vscode.LogOutputChannel;
@@ -22,7 +25,7 @@ async function reconcile(): Promise<void> {
   const rejected = conflicts(roots);
   const environment = unsupportedEnvironment(process.platform, process.arch, vscode.env.remoteName);
   if (environment !== reportedEnvironment) {
-    if (environment) output.warn(environment + ' Only lexical highlighting is available.');
+    if (environment) output.warn(environment + ' Only lexical highlighting and static snippets are available.');
     reportedEnvironment = environment;
   }
   if (vscode.workspace.isTrusted && !environment) {
@@ -76,25 +79,37 @@ async function showLaunchFailure(error: unknown): Promise<void> {
   if (choice === 'Installation Guide') await vscode.env.openExternal(vscode.Uri.parse('https://github.com/ProjectCuriositas/Mognitio#readme'));
   else if (choice === 'Open Settings') await vscode.commands.executeCommand('workbench.action.openSettings', 'mognitio.serverPath');
 }
-function schedule(): void {queue = queue.then(reconcile).catch(e => output.error(String(e)));}
+function schedule(): void {if (!languageActive) return; queue = queue.then(reconcile).catch(e => output.error(String(e)));}
 export function activate(extensionContext: vscode.ExtensionContext): void {
   context = extensionContext;
+  languageActive = vscode.workspace.textDocuments.some(d => d.languageId === 'mognitio');
+  for (const op of ['test','run','build'] as const) {
+    context.subscriptions.push(vscode.commands.registerCommand('mognitio.' + op + 'Project', () => {
+      projects ??= new ProjectCommands(context.extensionPath, folder =>
+        sessions.get(vscode.Uri.file(folder).toString())?.connectedServer);
+      return projects.run(op);
+    }));
+  }
   output = vscode.window.createOutputChannel('Mognitio', {log: true});
   context.subscriptions.push(output,
-    vscode.workspace.onDidChangeWorkspaceFolders(schedule),
-    vscode.workspace.onDidGrantWorkspaceTrust(schedule),
-    vscode.workspace.onDidOpenTextDocument(schedule),
+    vscode.workspace.onDidChangeWorkspaceFolders(event => {projects?.foldersChanged(event); schedule();}),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {projects?.trustChanged(); schedule();}),
+    vscode.workspace.onDidOpenTextDocument(doc => {
+      if (doc?.languageId === 'mognitio') languageActive = true;
+      schedule();
+    }),
     vscode.workspace.onDidCloseTextDocument(doc => {sessions.forEach(s => {void s.restoreManifest(doc.uri);}); schedule();}),
     vscode.workspace.onDidChangeTextDocument(event => {sessions.forEach(s => {void s.restoreManifest(event.document.uri);});}),
     vscode.workspace.onDidSaveTextDocument(doc => {sessions.forEach(s => {void s.restoreManifest(doc.uri);});}),
     vscode.workspace.onDidChangeConfiguration(e => {
-      if (e.affectsConfiguration('mognitio.serverPath')) void restart();
+      if (languageActive && e.affectsConfiguration('mognitio.serverPath')) void restart();
       else if (e.affectsConfiguration('editor.semanticHighlighting')) sessions.forEach(s => s.invalidate());
     }),
     vscode.commands.registerCommand('mognitio.restartServer', restart));
   schedule();
 }
 async function restart(): Promise<void> {
+  languageActive = true;
   queue = queue.then(async () => {
     await Promise.all([...sessions.values()].map(s => s.stop()));
     sessions.clear(); await reconcile();
@@ -102,7 +117,10 @@ async function restart(): Promise<void> {
   await queue;
 }
 export async function deactivate(): Promise<void> {
-  await queue;
-  await Promise.all([...sessions.values()].map(s => s.stop()));
-  sessions.clear();
+  const stopping = projects?.shutdown();
+  projects = undefined;
+  await Promise.all([stopping, queue.then(async () => {
+    await Promise.all([...sessions.values()].map(s => s.stop()));
+    sessions.clear();
+  })]);
 }

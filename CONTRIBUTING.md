@@ -51,6 +51,19 @@ a display (a headless X server is sufficient):
 - For development toolchains only, omit MOGNITIO_TEST_VSIX and explicitly set
   MOGNITIO_EXPECTED_IDENTITY to the generated identity.json.
 
+For project command tests, set MOGNITIO_TEST_VSIX to the package and
+MOGNITIO_TEST_CLI to an absolute path to a supported official mgn.
+Run `npm run integration:projects` in an isolated graphical session (for example,
+`xvfb-run -a npm run integration:projects`). This runner installs the VSIX and a
+test driver in a temporary profile, controls real dialogs and uses the session
+clipboard. It creates a disposable trusted workspace and runs the generated
+program. Use trusted toolchains and packages only.
+
+Repeat with MOGNITIO_TEST_UNTRUSTED=1 for snippets and command refusal in
+Restricted Mode, and separately with MOGNITIO_TEST_NO_LSP=1 for the standalone
+CLI flow. The normal run uses MOGNITIO_TEST_SERVER or the system server.
+Record the VSIX checksum, OS and tool versions for each run.
+
 The tests observe actual semantic colors through the editor renderer, alongside
 Extension Host diagnostics and dependency events. Renderer evidence is stored
 under the ignored .vscode-test/evidence directory. Development identity overrides

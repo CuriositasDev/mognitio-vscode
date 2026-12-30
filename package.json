@@ -2,7 +2,7 @@
   "name": "mognitio",
   "displayName": "Mognitio",
   "description": "Language support for Mognitio",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "mognitio",
   "license": "MIT",
   "engines": {
@@ -25,7 +25,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Only lexical highlighting is available in untrusted workspaces."
+      "description": "Only lexical highlighting and static snippets are available in untrusted workspaces."
     },
     "virtualWorkspaces": false
   },
@@ -53,6 +53,18 @@
       {
         "command": "mognitio.restartServer",
         "title": "Mognitio: Restart Language Server"
+      },
+      {
+        "command": "mognitio.testProject",
+        "title": "Mognitio: Test Project"
+      },
+      {
+        "command": "mognitio.runProject",
+        "title": "Mognitio: Run Project"
+      },
+      {
+        "command": "mognitio.buildProject",
+        "title": "Mognitio: Build Project"
       }
     ],
     "configuration": {
@@ -63,9 +75,21 @@
           "default": "",
           "scope": "machine",
           "description": "Absolute language server executable path. Empty selects mognitio-lsp from PATH."
+        },
+        "mognitio.cliPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to the official mgn executable for project commands. Leave empty to search PATH."
         }
       }
-    }
+    },
+    "snippets": [
+      {
+        "language": "mognitio",
+        "path": "./snippets/mognitio.json"
+      }
+    ]
   },
   "scripts": {
     "check": "tsc --noEmit",
@@ -73,10 +97,12 @@
     "test": "node --test test/*.test.cjs",
     "package": "npm run compile && vsce package --no-dependencies",
     "integration": "node test/run.cjs",
+    "integration:projects": "node test/run-projects.cjs",
     "package:prerelease": "npm run compile && vsce package --no-dependencies --pre-release",
     "integration:compatibility": "node test/run-compatibility.cjs"
   },
   "dependencies": {
+    "smol-toml": "1.9.1",
     "vscode-languageclient": "12.0.0"
   },
   "devDependencies": {
