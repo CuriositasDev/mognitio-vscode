@@ -64,8 +64,8 @@ export function relativeInput(p: Project, file: string): string | undefined {
 }
 export function missing(e: unknown): boolean {return (e as NodeJS.ErrnoException)?.code === 'ENOENT';}
 
-// Only roots and their immediate src and manifest entries are inspected
-// synchronously. A folder event alone cannot detect a retargeted alias.
+// Discovery inspects only roots and their immediate src and manifest entries.
+// A folder event alone cannot detect a retargeted alias.
 export function resolveFolder(folder: string): Project | undefined {
   try {
     const root = realpathSync.native(folder);
@@ -111,9 +111,11 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
     return {observed,projects,problems};
   };
   const {observed,projects,problems} = scan();
-  const current = () => {
+  const current = (selected: Project) => {
     const next = scan();
-    return projects.length === next.projects.length && projects.every((p,i) => next.projects[i].folder === p.folder) &&
+    // All roots matter for protection, but an independent folder gaining or
+    // losing a manifest cannot change the selected project's input approval.
+    return next.projects.some(p => p.folder === selected.folder && p.key === selected.key) &&
       observed.every((prior,i) => {
         const now = next.observed[i];
         return prior?.root === now?.root && prior?.key === now?.key &&
@@ -124,7 +126,12 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
 }
 
 export async function listInputs(root: string): Promise<Map<string,string>> {
+  return (await inspectInputs(root)).stamps;
+}
+
+export async function inspectInputs(root: string) {
   const stamps = new Map<string,string>();
+  const directories = new Map<string,string | undefined>();
   const add = async (name: string) => {
     const file = path.join(root, name);
     const st = await fs.lstat(file, {bigint:true});
@@ -135,7 +142,8 @@ export async function listInputs(root: string): Promise<Map<string,string>> {
   };
   const visit = async (name: string): Promise<void> => {
     const dir = path.join(root, name);
-    const st = await fs.lstat(dir).catch(e => {if (name === 'src' && missing(e)) return; throw e;});
+    const st = await fs.lstat(dir,{bigint:true}).catch(e => {if (name === 'src' && missing(e)) return undefined; throw e;});
+    directories.set(name,st && stamp(st));
     if (!st) return;
     if (!st.isDirectory() || await fs.realpath(dir) !== dir) throw new Error('Unsafe source directory: ' + dir);
     for (const entry of await fs.readdir(dir, {withFileTypes:true})) {
@@ -147,7 +155,18 @@ export async function listInputs(root: string): Promise<Map<string,string>> {
   };
   await add(manifest);
   await visit('src');
-  return stamps;
+  // A file stamp covers edits and a directory stamp covers additions and
+  // removals. Do no traversal or content reads in the final save turn.
+  const current = () => {
+    for (const records of [directories, stamps]) {
+      for (const [name, expected] of records) {
+        const st = lstatSync(path.join(root,name),{bigint:true,throwIfNoEntry:false});
+        if ((st && stamp(st)) !== expected) return false;
+      }
+    }
+    return true;
+  };
+  return {stamps,current};
 }
 
 export function sameInputs(a: Map<string,string>, b: Map<string,string>): boolean {

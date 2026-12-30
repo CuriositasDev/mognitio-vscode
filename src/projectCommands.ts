@@ -56,6 +56,12 @@ export class ProjectCommands {
       const prior = this.roots.get(removed.uri.fsPath);
       if (prior) this.lostRoot(prior);
     }
+    // Inspect this exact snapshot before a second event can undo an overlap.
+    // Project commands can be active without an editor or a language server.
+    if (vscode.workspace.isTrusted && !this.closed) {
+      const local = (vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file' && !f.uri.authority);
+      this.inspectWorkspace(local.map(f => f.uri.fsPath));
+    }
   }
 
   // Reconcile every observation before filtering candidates or showing the
@@ -232,7 +238,7 @@ export class ProjectCommands {
         }
         await state.refresh();
         guard();
-        const current = () => membership === this.workspaceGeneration && !state.observing && now.current();
+        const current = () => membership === this.workspaceGeneration && !state.observing && now.current(project);
         if (current()) return current;
       }
     };
@@ -281,7 +287,7 @@ export class ProjectCommands {
         } catch (error) {
           checkSelection();
           // A removed folder can disappear while the supervisor is checking
-          // its paths. Never retry a CLI, input or destination conflict.
+          // its paths. Retry only a failure attributed to that folder.
           if (error instanceof WorkspaceFolderError && removed(error.folder,membership,options)) continue;
           throw error;
         }
@@ -297,7 +303,7 @@ export class ProjectCommands {
     }
     checkSelection();
     report('Checking inputs');
-    const links = this.links ??= new ProjectLinks((root,folder,key) => this.lostRoot({root,folder,key}),
+    const links = this.links ??= new ProjectLinks((root,folder,key,failure) => this.lostRoot({root,folder,key},failure),
       (folder,key) => this.manifestFor(folder,key), () => this.inspectWorkspace());
     const terminal = new ProjectTerminal('Mognitio · ' + titleOf(command) + ' · ' + folder + ' · ' + id.slice(0,6),
       links,sup,task.cancel);

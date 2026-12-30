@@ -6,7 +6,9 @@
 - Review unsaved inputs, pass literal arguments, stop a running operation and confirm output replacement.
 - Navigate from verified compiler locations and messages in the result terminal to the exact source range.
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
-- Recheck project and source folder aliases before saving or starting a command. Ask for confirmation again after external input changes and include auto-saved files.
+- Stop an approved build if a compiler link detects manifest deletion or a temporary workspace change introduces overlapping sources, even with no editor open.
+- Keep an unsaved project entry selected across repeated diagnostic checks. Ignore unrelated manifest changes and recheck protection after folder removal.
+- Recheck project and source folder aliases and the full input list before saving. Ask again after external edits and remove auto-saved files from the unsaved list.
 - Clear previous arguments and replacement candidates when a project root or entry changes, including changes observed by compiler links or the command supervisor.
 - Invalidate approvals and compiler links when a project changes roots, loses its manifest or overlaps another source tree, even if you cancel the picker.
 - Account for manifest changes seen during saves, diagnostic checks and input verification, even when the previous entry is restored.
