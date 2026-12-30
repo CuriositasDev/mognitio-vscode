@@ -31,7 +31,23 @@ function remaining(state: ProjectState): string[] {
 }
 
 type Item = ReturnType<typeof dirtyInputs>[number];
-const maxSaveChecks = 4;
+const maxInputChecks = 4;
+
+// Discard partial scans and keep the evidence until a stable review is
+// possible. Only a new user decision resets the automatic retry budget.
+function retryScan(state: ProjectState, error: unknown, attempt: number): boolean {
+  if (!(error instanceof InputsChanged) || attempt >= maxInputChecks) return false;
+  state.review?.interrupted(error);
+  return true;
+}
+
+export async function initialInputs(state: ProjectState, guard: () => void) {
+  for (let attempt = 1; ; attempt++) {
+    guard();
+    try {return await listInputs(state.project.root,state);}
+    catch (error) {if (!retryScan(state,error,attempt)) throw error;}
+  }
+}
 
 // VS Code saves via the original URI, which may go through a workspace alias.
 // Do the final path checks in the same extension-host turn as the request.
@@ -129,7 +145,7 @@ class SaveBatch {
       let stalled = 0;
       for (;;) {
         guard();
-        if (stalled++ >= maxSaveChecks) throw new Error('Project files keep changing. Wait for writes to finish and retry.');
+        if (stalled++ >= maxInputChecks) throw new Error('Project files keep changing. Wait for writes to finish and retry.');
         const priorCount = accounted.size;
         // A fresh scan needs a workspace check on each side. A scan from
         // the previous save already has its first check.
@@ -252,12 +268,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       if (!current()) continue;
       return {...inputs,current};
     } catch (e) {
-      // Bound automatic rescans if the tree never settles enough to prompt.
-      if (e instanceof InputsChanged && ++interrupted < maxSaveChecks) {
-        for (const name of e.paths) state.review?.record(name);
-        changed = true;
-        continue;
-      }
+      if (retryScan(state,e,++interrupted)) {changed = true; continue;}
       if (e instanceof Cancelled) throw e;
       throw new Error(String(e) + '\n' + report(saved,remaining(state)));
     }

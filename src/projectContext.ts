@@ -255,7 +255,7 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
 
 // Only a known change to a project input can be resolved by fresh consent.
 export class InputsChanged extends Error {
-  constructor(readonly paths: string[]) {super('Project inputs changed. Retry the command.');}
+  constructor(readonly paths: string[], readonly directory?: string) {super('Project inputs changed. Retry the command.');}
 }
 
 export async function listInputs(root: string, tracking?: InputTracking): Promise<Map<string,string>> {
@@ -274,13 +274,20 @@ export async function inspectInputs(root: string, tracking?: InputTracking) {
     }
     stamps.set(name, stamp(st));
   };
-  const visit = async (name: string): Promise<void> => {
+  const children = async (name: string) => {
     const dir = path.join(root, name);
     const st = await fs.lstat(dir,{bigint:true}).catch(e => {if (name === 'src' && missing(e)) return undefined; throw e;});
     directories.set(name,st && stamp(st));
-    if (!st) return;
+    if (!st) return [];
     if (!st.isDirectory() || await fs.realpath(dir) !== dir) throw new Error('Unsafe source directory: ' + dir);
-    for (const entry of await fs.readdir(dir, {withFileTypes:true})) {
+    return fs.readdir(dir,{withFileTypes:true});
+  };
+  const visit = async (name: string): Promise<void> => {
+    const entries = await children(name).catch(error => {
+      if (missing(error)) throw new InputsChanged([],name);
+      throw error;
+    });
+    for (const entry of entries) {
       const child = path.join(name, entry.name);
       if (entry.isSymbolicLink()) throw new Error('Remove the link from the source tree: ' + child);
       if (entry.isDirectory()) await visit(child);

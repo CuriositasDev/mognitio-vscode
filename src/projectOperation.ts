@@ -6,7 +6,7 @@ import type {ProjectState} from './projectHistory';
 import {documents} from './projectInputs';
 import {argumentsForRun, confirmCommand, destination, type Destination, folders, titleOf} from './projectPrompts';
 import {BuildPublication} from './projectPublication';
-import {Cancelled, checkLocation, dirtyInputs, prepareInputs, saveReport} from './projectSave';
+import {Cancelled, checkLocation, dirtyInputs, initialInputs, prepareInputs, saveReport} from './projectSave';
 import {ProjectSupervisor, type CliIdentity, type ExecutionResult, type ProjectCommand, WorkspaceFolderError} from './projectSupervisor';
 import {ProjectTerminal} from './projectTerminal';
 
@@ -75,7 +75,7 @@ export class ProjectOperation {
     checkLocation(this.state);
     const {review} = this.selection;
     review.checkDrafts(documents(this.project,review));
-    const initial = await listInputs(root,this.state);
+    const initial = await initialInputs(this.state,this.guard);
     await review.settled();
     if (review.reset(initial)) this.state.revision++;
     await this.host.verifyRoot(this.state,this.guard);
