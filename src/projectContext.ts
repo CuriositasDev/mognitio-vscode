@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import {constants, promises as fs, lstatSync, realpathSync, statSync, type BigIntStats} from 'node:fs';
+import {constants, promises as fs, lstatSync, readlinkSync, realpathSync, statSync, type BigIntStats} from 'node:fs';
 import type {parse as ParseToml} from 'smol-toml' with {'resolution-mode': 'import'};
 const {parse}: {parse: typeof ParseToml} = require('smol-toml');
 import {conflicts, contains} from './policy';
@@ -92,16 +92,25 @@ function inputName(root: string, file: string): string | undefined {
 export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): string | undefined {
   const direct = inputName(p.folder,file) ?? inputName(p.root,file);
   if (direct) return direct;
-  // Preserve the name of a deleted draft by resolving the nearest existing
-  // directory. This only establishes membership, never permission to save.
-  let ancestor = file;
-  for (;;) {
+  // A directory alias may itself be dangling after deletion. Expand its
+  // target before appending the missing suffix. This establishes membership
+  // only; a save still needs the exact live file identity.
+  let ancestor = file, suffix = '';
+  for (let links = 0; links <= 40;) {
     try {
-      const resolved = realpathSync.native(ancestor);
-      return inputName(p.root,path.join(resolved,path.relative(ancestor,file)));
+      return inputName(p.root,path.join(realpathSync.native(ancestor),suffix));
     } catch (error) {
-      const parent = path.dirname(ancestor);
-      if (!missing(error) || parent === ancestor) return;
+      if (!missing(error)) return;
+    }
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) return;
+    try {
+      const target = readlinkSync(ancestor);
+      ancestor = path.isAbsolute(target) ? target : parent + path.sep + target;
+      links++;
+    } catch (error) {
+      if (!missing(error)) return;
+      suffix = path.join(path.basename(ancestor),suffix);
       ancestor = parent;
     }
   }
@@ -146,7 +155,7 @@ export function resolveFolder(folder: string): Project | undefined {
 
 export type ProtectedFolder = Pick<Project,'folder'|'root'|'source'|'sourceKey'> & {manifest: string};
 
-// Resolve the addition in the same turn as discovery. Only an absent entry
+// Capture paths in the same turn as discovery. Only an absent entry
 // can use the unresolved basename. A dangling link is not an absent entry.
 export function captureProtection(project: Project): ProtectedFolder {
   const {folder,root,source,sourceKey} = project;
@@ -159,7 +168,8 @@ export type Exclusion = {project: Project; reason: 'manifest' | 'overlap'; messa
 
 // Discovery and the last synchronous save/launch check report the same
 // exclusions. Notify the host even if the picker will have no valid items.
-export function discover(folders: string[], inspect = resolveFolder, exclude?: (failure: Exclusion) => void) {
+export function discover(folders: string[], inspect = resolveFolder, exclude?: (failure: Exclusion) => void,
+                         observe?: (roots: (Project | undefined)[]) => void) {
   const scan = () => {
     const problems: string[] = [], projects: Project[] = [];
     const observed = folders.map(inspect);
@@ -182,6 +192,7 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
       exclude?.(failure);
       problems.push(failure.message);
     }
+    observe?.(observed);
     return {observed,projects,problems};
   };
   const {observed,projects,problems} = scan();
@@ -231,13 +242,14 @@ export async function inspectInputs(root: string, unavailable?: () => void) {
   await visit('src');
   // A file stamp covers edits and a directory stamp covers additions and
   // removals. Do no traversal or content reads in the final save turn.
-  const current = () => {
+  const current = (changed?: (name: string, value?: string) => void) => {
     for (const [name,expected] of directories) {
       const st = lstatSync(path.join(root,name),{bigint:true,throwIfNoEntry:false});
       if ((st && stamp(st)) !== expected) return false;
     }
     for (const [name,expected] of stamps) {
-      if (currentInput(path.join(root,name),name,unavailable) !== expected) return false;
+      const value = currentInput(path.join(root,name),name,unavailable);
+      if (value !== expected) {changed?.(name,value); return false;}
     }
     return true;
   };

@@ -6,7 +6,7 @@ import {captureProtection, discover, type Exclusion, keyOf, listInputs, Project,
 import {documents, InputReview, ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
-import {Cancelled, checkLocation, prepareInputs} from './projectSave';
+import {Cancelled, checkLocation, dirtyInputs, prepareInputs} from './projectSave';
 import {ProjectSupervisor, ProjectCommand, SupervisorValidation, WorkspaceFolderError} from './projectSupervisor';
 import {ProjectTerminal} from './projectTerminal';
 
@@ -27,7 +27,7 @@ function configuredPath(): string {
 }
 type Task = {
   command: ProjectCommand, project: Project, source: vscode.CancellationTokenSource,
-  supervisor?: ProjectSupervisor, cancel: () => void, protectOutput?: boolean, failure?: string
+  supervisor?: ProjectSupervisor, cancel: () => void, protection?: Map<string,string>, failure?: string
 };
 
 export class ProjectCommands {
@@ -49,20 +49,35 @@ export class ProjectCommands {
       if (prior) this.lostRoot(prior);
     }
     if (!vscode.workspace.isTrusted || this.closed) {this.revoke(); return;}
-    // Observe every addition synchronously, even without a language server.
-    // Preserve that evidence separately from the live workspace list.
+    // Capture the new workspace even when no language server is running.
     const local = (vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file' && !f.uri.authority);
-    const {observed} = this.inspectWorkspace(local.map(f => f.uri.fsPath));
-    const builds = [...this.active.values()].filter(t => t.protectOutput);
+    this.inspectWorkspace(local.map(f => f.uri.fsPath));
+  }
+
+  // Every discovery path can be the only witness to a retargeted alias.
+  // Send each new observation once, in order, alongside the live folder list.
+  private protectOutputs(observed: (Project | undefined)[]): void {
+    const builds = [...this.active.values()].filter(t => t.protection);
     if (!builds.length) return;
     try {
       const paths = folders();
-      const added = event.added.map(f => {
-        const project = observed.find(p => p?.folder === f.uri.fsPath);
-        if (!project) throw new Error('Cannot resolve ' + f.uri.fsPath);
+      const areas = observed.map((project,i) => {
+        if (!project) throw new Error('Cannot resolve ' + paths[i]);
         return captureProtection(project);
       });
-      for (const task of builds) void task.supervisor?.protect(added,paths).catch(task.cancel);
+      for (const task of builds) {
+        const previous = task.protection!;
+        const next = new Map<string,string>();
+        const changed = areas.filter(area => {
+          if (area.folder === task.project.folder) return false;
+          const identity = JSON.stringify(area);
+          next.set(area.folder,identity);
+          return previous.get(area.folder) !== identity;
+        });
+        if (!changed.length && previous.size === next.size) continue;
+        task.protection = next;
+        void task.supervisor?.protect(changed,paths).catch(task.cancel);
+      }
     } catch (error) {
       for (const task of builds) {
         task.failure ??= 'Cannot verify the protected workspace areas. ' + String(error);
@@ -105,7 +120,7 @@ export class ProjectCommands {
   };
 
   inspectWorkspace(paths = folders()) {
-    return discover(paths,this.inspectFolder,this.excluded);
+    return discover(paths,this.inspectFolder,this.excluded, observed => this.protectOutputs(observed));
   }
 
   manifestFor(folder: string, key = this.roots.get(folder)?.key) {
@@ -244,9 +259,11 @@ export class ProjectCommands {
           this.drop(state);
           throw new Error('The selected project changed. Select the project again.');
         }
+        const protection = task.protection;
         await state.refresh();
         guard();
-        const current = () => membership === this.workspaceGeneration && !state.observing && now.current(project);
+        const current = () => membership === this.workspaceGeneration && !state.observing &&
+          now.current(project) && protection === task.protection && !token.isCancellationRequested;
         if (current()) return current;
       }
     };
@@ -308,22 +325,13 @@ export class ProjectCommands {
       checkSelection();
       if (command === 'build') output = await destination(root,history,token);
       await validate(false);
-      const membership = this.workspaceGeneration;
       if (!await confirmCommand(project,command,cli,this.server(folder),args,output)) continue;
       checkSelection();
       if (output) {
-        // Keep observing this destination across saves and every launch retry.
-        // A folder added while the dialog was open can still be present now.
-        task.protectOutput = true;
-        if (membership !== this.workspaceGeneration) {
-          const paths = folders();
-          const current = this.inspectWorkspace(paths).observed;
-          const added = current.flatMap((p,i) => {
-            if (!p) throw new Error('Cannot resolve ' + paths[i]);
-            return p.folder === folder ? [] : [captureProtection(p)];
-          });
-          await sup.protect(added,paths);
-        }
+        // Start a fresh observation set at consent, including changes made
+        // while the destination dialog was open.
+        task.protection = new Map();
+        this.inspectWorkspace();
       }
       break;
     }
@@ -378,7 +386,7 @@ export class ProjectCommands {
             checkSelection();
             checkLocation(state);
             inputsChanged = review.changed || tracking.changed || state.revision !== revision ||
-              [...documents(project).values()].some(doc => doc.isDirty);
+              dirtyInputs(state).length > 0;
             const allowed = snapshot.current() && !inputsChanged;
             publishing = allowed && command === 'build';
             return allowed;

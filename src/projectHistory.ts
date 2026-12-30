@@ -98,7 +98,8 @@ export async function verifiedSave(file: string, text: string, tracking?: Manife
 // for one exact file stamp, never for a later write to the same path.
 export class InputReview {
   private changes = new Map<string,string | undefined>();
-  private multiple = false;
+  private requiresReview = false;
+  private moved?: string;
   private stamps?: Map<string,string>;
   private pending = new Set<Promise<string | undefined>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
@@ -109,28 +110,54 @@ export class InputReview {
   readonly drafts = new Map<vscode.TextDocument,string>();
   constructor(private readonly tracking?: ManifestTracking) {}
 
-  track(name: string, doc: vscode.TextDocument): void {
-    if (!doc.isDirty || doc.isClosed) this.drafts.delete(doc);
-    else if (!this.drafts.has(doc)) this.drafts.set(doc,name);
+  track(name: string | undefined, doc: vscode.TextDocument): void {
+    const original = this.drafts.get(doc);
+    if (original && original !== name) this.moved ??= original;
+    if (doc.isClosed) this.drafts.delete(doc);
+    else if (!original && name && doc.isDirty) this.drafts.set(doc,name);
+  }
+
+  checkDrafts(current: Map<string,vscode.TextDocument>): void {
+    for (const [doc,name] of this.drafts) {
+      if (!doc.isClosed && current.get(name) !== doc) this.moved ??= name;
+    }
+    if (this.moved) throw new Error('The save destination changed. Review ' + this.moved + ' before retrying.');
+  }
+
+  // A scan can straddle a verified save. Accept both ends of that transition,
+  // but remember any other observation even if the caller has to rescan.
+  beginScan() {
+    if (!this.stamps) return;
+    const before = new Map(this.stamps);
+    return (current: Map<string,string>) => {
+      if (before.size !== current.size) this.requiresReview = true;
+      for (const [name,value] of current) {
+        if (!before.has(name)) this.requiresReview = true;
+        else if (before.get(name) !== value) this.record(name,value);
+      }
+    };
   }
 
   observe(name: string, file: string, removed: boolean): string | undefined {
     const value = removed ? undefined : currentInput(file,name,this.tracking?.manifestUnavailable);
+    this.record(name,value);
+    return value;
+  }
+  record(name: string, value?: string): void {
     if (!value || value !== this.stamps?.get(name)) {
-      if (this.changes.has(name) && this.changes.get(name) !== value) this.multiple = true;
+      if (this.changes.has(name) && this.changes.get(name) !== value) this.requiresReview = true;
       this.changes.set(name,value);
     }
-    return value;
   }
   saved(name: string, file: string, text?: string): Promise<string | undefined> {
     if (text === undefined) {
-      this.multiple = true;
+      this.requiresReview = true;
       return Promise.resolve(undefined);
     }
     const generation = this.generation;
     const operation = verifiedSave(file,text,this.tracking,name).then(value => {
       if (generation !== this.generation) return;
-      if (!value) {this.multiple = true; return;}
+      if (!value) {this.requiresReview = true; return;}
       if (this.changes.get(name) === value) this.changes.delete(name);
       this.stamps?.set(name,value);
       this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
@@ -140,17 +167,18 @@ export class InputReview {
     void operation.then(() => this.pending.delete(operation), () => this.pending.delete(operation));
     return operation;
   }
-  async account(name: string, file: string, text: string, expected: string): Promise<string | undefined> {
+  async account(name: string, file: string, text: string): Promise<string | undefined> {
     await this.settled();
     const proof = this.proofs.get(name);
-    if (proof?.file === file && proof.value === expected &&
-        proof.text === createHash('sha256').update(text,'utf16le').digest('hex')) return proof.value;
+    // Keep the identity verified at notification time. The caller compares
+    // it with the scan, including a scan that preceded this save.
+    if (proof?.file === file && proof.text === createHash('sha256').update(text,'utf16le').digest('hex')) return proof.value;
     return this.saved(name,file,text);
   }
   async settled(): Promise<void> {
     while (this.pending.size) await Promise.all([...this.pending]);
   }
-  get changed(): boolean {return this.pending.size > 0 || this.multiple || this.changes.size > 0;}
+  get changed(): boolean {return this.pending.size > 0 || this.requiresReview || this.changes.size > 0;}
   matches(current: Map<string,string>): boolean {
     return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
   }
@@ -160,7 +188,7 @@ export class InputReview {
     this.proofs.clear();
     this.stamps = new Map(current);
     this.changes.clear();
-    this.multiple = false;
+    this.requiresReview = false;
     return changed;
   }
 }
@@ -188,8 +216,8 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     const capture = (doc: vscode.TextDocument, edited: boolean, saved = false) => {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
-      if (!name) return;
       this.review?.track(name,doc);
+      if (!name) return;
       if (saved) this.saved?.add(name);
       if (saved && this.review) {
         let text: string | undefined;
