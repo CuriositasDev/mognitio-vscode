@@ -619,3 +619,69 @@ test('a manifest change during the first raw read clears diagnostics for the ear
   assert.deepEqual(f.shown.at(-1),[]);
   assert.equal(f.session.cache.has(f.manifestUri.toString()),false);
 });
+
+for(const mode of ['overwrite','same size','with event','after first read','rewrite','touch','unchanged','fresh result']){
+ test('manifest at first diagnostic read, '+mode,async t=>{
+  let armed=false;
+  const initial='invalid A';
+  const changed=mode==='same size'?'# saved B':'[project]\nname="demo"\nroot_namespace="Demo"\n';
+  const f=await fixture(t,undefined,async(manifest,file)=>{
+   if(!armed)return;
+   armed=false;
+   const read=file.read.bind(file);
+   file.read=async(...args)=>{
+    file.read=read;
+    const early=mode==='after first read'?await read(...args):undefined;
+    if(mode==='touch')fs.utimesSync(manifest,1700000000,1700000000);
+    else if(mode==='rewrite')fs.writeFileSync(manifest,initial);
+    else if(mode!=='unchanged')fs.writeFileSync(manifest,changed);
+    if(mode==='with event')await f.session.restoreManifest(f.manifestUri);
+    return early||read(...args);
+   };
+  });
+  const previous=[{message:'prior A'}], next=[{message:'another error for A'}];
+  await f.publish(previous);
+  assert.deepEqual(f.shown.at(-1),previous);
+  armed=true;
+  await f.publish(next);
+  assert(!armed);
+  const retain=['rewrite','touch','unchanged'].includes(mode);
+  assert.equal(fs.readFileSync(f.manifestUri.fsPath,'utf8'),retain?initial:changed);
+  if(mode==='fresh result')await f.publish([]);
+  await f.session.restoreManifest(f.manifestUri);
+  assert.deepEqual(f.shown.at(-1),retain?next:[]);
+  if(!retain&&mode!=='fresh result') assert(!f.session.cache.has(f.manifestUri.toString()));
+ });
+}
+
+for (const anchor of ['no prior', 'restored']) {
+  for (const mode of ['unchanged', 'touch', 'rewrite', 'overwrite']) {
+    test('first diagnostic receipt with ' + anchor + ' evidence: ' + mode, async t => {
+      let armed = false;
+      const f = await fixture(t,undefined,async (manifest,file) => {
+        if (!armed) return;
+        armed = false;
+        const read = file.read.bind(file);
+        file.read = async (...args) => {
+          file.read = read;
+          if (mode === 'touch') await fs.promises.utimes(manifest,1700000000,1700000000);
+          if (mode === 'rewrite') await fs.promises.writeFile(manifest,'invalid A');
+          if (mode === 'overwrite') await fs.promises.writeFile(manifest,'invalid B');
+          return read(...args);
+        };
+      });
+      if (anchor === 'restored') await f.session.restoreManifest(f.manifestUri);
+      const diagnostics = [{message:'first A error'}];
+      armed = true;
+      await f.publish(diagnostics);
+      assert(!armed);
+      const accepted = mode === 'unchanged' || (anchor === 'restored' && mode !== 'overwrite');
+      assert.deepEqual(f.shown.at(-1),accepted ? diagnostics : []);
+      assert.equal(f.session.cache.has(f.manifestUri.toString()),accepted);
+      // A later stable receipt establishes its own baseline and catches up.
+      const fresh = [{message:'fresh stable result'}];
+      await f.publish(fresh);
+      assert.deepEqual(f.shown.at(-1),fresh);
+    });
+  }
+}

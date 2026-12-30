@@ -419,6 +419,15 @@ def _runtime_directory():
     return Path("/run/user") / str(os.geteuid())
 
 
+def _captured_key(snapshot, field):
+    key = snapshot.get(field)
+    if key is None:
+        return None
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9]+:[0-9]+", key):
+        raise ArtifactsError(f"Invalid captured workspace identity: {field}")
+    return tuple(map(int, key.split(":")))
+
+
 class OutputTarget:
     def __init__(self, path, workspace_folders, input_paths=None, previous=None):
         self.path = _absolute(path)
@@ -427,6 +436,7 @@ class OutputTarget:
         self.folders = list(workspace_folders)
         self.inputs = list(input_paths or [])
         self.previous = previous
+        self.published = None
         self.parent_fd = self.stage_fd = self.stage_directory_fd = self.lock_fd = self.artifact_fd = None
         self.stage_name = None
         try:
@@ -478,7 +488,13 @@ class OutputTarget:
                     _id(os.fstat(self.parent_fd)) != self.parent or _mount(self.parent_fd) != self.parent_mount):
                 raise ArtifactsError("Output parent changed; select the destination again")
             output_real = self.parent_real / self.path.name
-            ancestors = {_id_key(directory.stat()) for directory in output_real.parents}
+            # Record the first component below each ancestor. A directory
+            # observed as a workspace root protects only its input areas.
+            ancestors = {}
+            child = output_real
+            for directory in output_real.parents:
+                ancestors[_id_key(directory.stat())] = child.name
+                child = directory
             for folder in folders:
                 root = _absolute(folder)
                 source = root / "src"
@@ -487,19 +503,22 @@ class OutputTarget:
                 for protected in (source, root / "mognitio.toml"):
                     if _inside(self.path, protected) or _inside(output_real, _workspace_path(folder, protected)):
                         raise _protected_output(folder)
-            for snapshot in captured:
-                folder, root, source, manifest, source_key = snapshot
-                protected = (folder / "src", folder / "mognitio.toml",
-                             root / "src", root / "mognitio.toml", source, manifest)
-                if (source_key in ancestors or any(
-                        _inside(output, area) for output in (self.path, output_real) for area in protected)):
-                    raise _protected_output(str(folder))
             existing = self._existing()
-            if self.previous is None:
+            expected = self.published or self.previous
+            if expected is None:
                 if existing is not None:
                     raise ArtifactsError("Output already exists; choose a new name")
-            elif existing != self.previous:
+            elif existing != expected:
                 raise ArtifactsError("The previously published output changed")
+            output_keys = {(int(item["dev"]), int(item["ino"]))
+                           for item in (self.previous, self.published) if item is not None}
+            for folder, root, source, manifest, root_key, source_key, manifest_key in captured:
+                protected = (folder / "src", folder / "mognitio.toml",
+                             root / "src", root / "mognitio.toml", source, manifest)
+                if (source_key in ancestors or manifest_key in output_keys or
+                        ancestors.get(root_key) in ("src", "mognitio.toml") or
+                        any(_inside(output, area) for output in (self.path, output_real) for area in protected)):
+                    raise _protected_output(str(folder))
             if existing is not None:
                 for path in self.inputs:
                     if _id(os.stat(path)) == {"dev": existing["dev"], "ino": existing["ino"]}:
@@ -526,13 +545,12 @@ class OutputTarget:
             try:
                 folder, root, source, manifest = (
                     _absolute(snapshot[key]) for key in ("folder", "root", "source", "manifest"))
-                key = snapshot.get("sourceKey")
-                if key is not None and (not isinstance(key, str) or not re.fullmatch(r"[0-9]+:[0-9]+", key)):
-                    raise ArtifactsError("Invalid captured workspace source identity")
-                source_key = tuple(map(int, key.split(":"))) if key is not None else None
+                root_key = _captured_key(snapshot, "rootKey")
+                source_key = _captured_key(snapshot, "sourceKey")
+                manifest_key = _captured_key(snapshot, "manifestKey")
             except (KeyError, TypeError) as error:
                 raise ArtifactsError("Invalid captured workspace folder") from error
-            captured.append((folder, root, source, manifest, source_key))
+            captured.append((folder, root, source, manifest, root_key, source_key, manifest_key))
             # Own sources also protect the destination. Only omit the self
             # comparison, never another workspace alias of the same root.
             if snapshot.get("selected") is True:
@@ -677,6 +695,7 @@ class OutputTarget:
                 raise PublicationUnknown("Output changed after publication; inspect the destination")
             if self.path.parent.resolve(strict=True) != self.parent_real or _id(self.path.stat()) != _id(os.fstat(self.artifact_fd)):
                 raise PublicationUnknown("Publication path changed; inspect the destination")
+            self.published = result
             return result
         except (OSError, ArtifactsError) as error:
             raise PublicationUnknown("Publication occurred but its result is unknown; inspect the destination") from error

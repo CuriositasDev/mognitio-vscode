@@ -163,7 +163,7 @@ export class Session {
   manifest(uri: vscode.Uri): boolean {
     return !!this.folder && uri.fsPath === path.join(this.folder.uri.fsPath, 'mognitio.toml');
   }
-  private async manifestDisk(): Promise<string | undefined> {
+  private async manifestDisk(freshness?: {confirmed: string | undefined}): Promise<string | undefined> {
     if (!this.folder) return;
     const folder = this.folder.uri.fsPath;
     const manifest = path.join(folder, 'mognitio.toml');
@@ -188,6 +188,10 @@ export class Session {
         // Diagnostics require matching bytes across attempts. Leave cache
         // updates to the caller after it checks for a newer notification.
         if (previous !== undefined && previous !== result.hash) consistent = false;
+        // An unstable first observation can already contain a newer file's
+        // bytes. Only evidence captured before this receipt can establish
+        // freshness during a retry or concurrent restore.
+        if (freshness && !result.stable && result.hash !== freshness.confirmed) consistent = false;
         if (result.stable) return consistent ? result.hash : undefined;
         previous = result.hash;
       }
@@ -255,10 +259,11 @@ export class Session {
     const receive = ++this.manifestReceive;
     ++this.manifestRead;
     const baseline = this.manifestBaseline = new ManifestBaseline();
+    const freshness = {confirmed:this.manifestDiagnostics.confirmedDisk};
     // A newer receipt supersedes earlier restore reads, without changing disk generation.
     this.manifestObservation = undefined;
     const current = () => valid() && receive === this.manifestReceive;
-    const before = await this.manifestDisk();
+    const before = await this.manifestDisk(freshness);
     while (this.manifestObservation) await this.manifestObservation;
     if (!current()) return;
     this.manifestBaseline = undefined;

@@ -102,6 +102,7 @@ export class InputReview {
   private requiresReview = false;
   private moved?: string;
   private stamps?: Map<string,string>;
+  private initialDrafts = new Map<string,string | undefined>();
   private pending = new Set<Promise<string | undefined>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
@@ -116,7 +117,12 @@ export class InputReview {
       const original = this.drafts.get(doc);
       if (original !== name) this.moved ??= original ?? name;
       if (doc.isClosed) this.drafts.delete(doc);
-    } else if (doc.isDirty && !doc.isClosed) this.drafts.set(doc,name);
+    } else if (doc.isDirty && !doc.isClosed) {
+      this.drafts.set(doc,name);
+      if (!this.stamps && name && !this.initialDrafts.has(name)) {
+        this.initialDrafts.set(name,currentInput(doc.uri.fsPath,name,this.tracking?.manifestUnavailable));
+      }
+    }
   }
 
   checkDrafts(current: Map<string,vscode.TextDocument>): void {
@@ -146,7 +152,8 @@ export class InputReview {
     return value;
   }
   record(name: string, value?: string): void {
-    if (!value || value !== this.stamps?.get(name)) {
+    const expected = this.stamps ? this.stamps.get(name) : this.proofs.get(name)?.value;
+    if (!value || value !== expected) {
       if (this.changes.has(name) && this.changes.get(name) !== value) this.requiresReview = true;
       this.changes.set(name,value);
     }
@@ -161,7 +168,8 @@ export class InputReview {
       if (generation !== this.generation) return;
       // A verified save may advance a stamp, but only a fresh confirmation
       // can admit a new input, even if it disappears before the next scan.
-      if (!value || (this.stamps && !this.stamps.has(name))) {this.requiresReview = true; return;}
+      const existing = this.stamps ? this.stamps.has(name) : this.initialDrafts.get(name) !== undefined;
+      if (!value || !existing) {this.requiresReview = true; return;}
       if (this.changes.get(name) === value) this.changes.delete(name);
       this.stamps?.set(name,value);
       this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
@@ -187,10 +195,22 @@ export class InputReview {
     return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
   }
   reset(current: Map<string,string>): boolean {
+    const next = new Map(current);
+    // The initial scan may straddle Auto Save. Only an existing draft can
+    // transition from its selection stamp to a verified editor write.
+    if (!this.stamps) {
+      for (const [name,before] of this.initialDrafts) {
+        const after = this.proofs.get(name)?.value;
+        const seen = current.get(name);
+        if (seen !== before && (!after || seen !== after)) this.requiresReview = true;
+        if (after && seen === before) next.set(name,after);
+      }
+      this.initialDrafts.clear();
+    }
     const changed = !this.matches(current);
     this.generation++;
     this.proofs.clear();
-    this.stamps = new Map(current);
+    this.stamps = next;
     this.changes.clear();
     this.requiresReview = false;
     return changed;
@@ -213,7 +233,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     manifestChanged?: (entry: Entry | undefined) => void
   };
 
-  constructor(readonly project: Project, private directory: FileHandle,
+  constructor(readonly project: Project, private directory: FileHandle | undefined,
               private onIdle?: (state: ProjectState) => void,
               readonly lostRoot?: (project: Project) => void,
               private readonly entryLost?: (project: Project) => void) {
@@ -272,6 +292,25 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     };
     this.subscriptions.push(watcher, watcher.onDidChange(u => event(u,false)),
       watcher.onDidCreate(u => event(u,false)), watcher.onDidDelete(u => event(u,true)));
+  }
+
+  beginReview() {
+    const review = this.review = new InputReview(this);
+    const saved = this.saved = new Set<string>();
+    const initialRevision = this.revision;
+    documents(this.project,review);
+    return {state:this,review,saved,initialRevision};
+  }
+
+  async openDirectory(): Promise<void> {
+    if (this.directory) return;
+    const directory = await fs.open(this.project.root,constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      if (keyOf(await directory.stat({bigint:true})) !== this.project.key || this.disposed) {
+        throw new Error('Project replaced.');
+      }
+      this.directory = directory;
+    } catch (error) {await directory.close(); throw error;}
   }
 
   readonly manifestUnavailable = () => this.forgetEntry();
@@ -334,7 +373,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     // Establish the disk baseline even when the command starts with a draft.
     this.disk();
     await this.settled();
-    if (keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
+    if (!this.directory || keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
   }
   private async settled(): Promise<void> {
     let pending;
@@ -345,6 +384,6 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     this.disposed = true;
     for (const item of this.subscriptions) item.dispose();
     this.history.forget();
-    close(this.directory);
+    if (this.directory) close(this.directory);
   }
 }

@@ -142,9 +142,11 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       nextItem: for (const item of items) {
         // Keep the last checks synchronous with the save. Retry metadata
         // churn only a few times, even when unrelated writes never settle.
-        for (let attempt = 0; ; attempt++) {
+        let stalled = 0;
+        for (;;) {
           guard();
-          if (attempt >= maxSaveChecks) throw new Error('Project files keep changing. Wait for writes to finish and retry.');
+          if (stalled++ >= maxSaveChecks) throw new Error('Project files keep changing. Wait for writes to finish and retry.');
+          const priorCount = accounted.size;
           const valid = item.doc.isDirty ? await validate(false) : undefined;
           const inputs = await inspectInputs(root,state.manifestUnavailable);
           const current = inputs.stamps;
@@ -152,6 +154,9 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
           guard();
           // Compare the completed enumeration even if workspace validation expired.
           if (!await accountClean(current)) {changed = true; continue confirm;}
+          // A verified save consumes one approved item. Only consecutive
+          // retries without such progress count towards the churn limit.
+          if (accounted.size > priorCount) stalled = 0;
           if (!item.doc.isDirty) {
             if (accounted.has(item.name)) continue nextItem;
             continue;

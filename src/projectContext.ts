@@ -159,15 +159,21 @@ export function resolveFolder(folder: string): Project | undefined {
   } catch {return undefined;}
 }
 
-export type ProtectedFolder = Pick<Project,'folder'|'root'|'source'|'sourceKey'> & {manifest: string};
+export type ProtectedFolder = Pick<Project,'folder'|'root'|'source'|'sourceKey'> &
+  {rootKey: string, manifest: string, manifestKey?: string};
 
 // Capture paths in the same turn as discovery. Only an absent entry
 // can use the unresolved basename. A dangling link is not an absent entry.
-export function captureProtection(project: Project): ProtectedFolder {
+export function captureProtection(project: Project, observed?: BigIntStats): ProtectedFolder {
   const {folder,root,source,sourceKey} = project;
   if (!sourceKey && lstatSync(source,{throwIfNoEntry:false})) throw new Error('Cannot resolve ' + source);
   const file = path.join(root,manifest);
-  return {folder,root,source,sourceKey,manifest:lstatSync(file,{throwIfNoEntry:false}) ? realpathSync.native(file) : file};
+  // Preserve the identity seen by the eligibility check, even when the
+  // entry is moved back before the supervisor processes this observation.
+  const entry = observed ?? lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  const target = entry?.isSymbolicLink() ? realpathSync.native(file) : file;
+  const info = entry?.isSymbolicLink() ? statSync(target,{bigint:true}) : entry;
+  return {folder,root,rootKey:project.key,source,sourceKey,manifest:target,manifestKey:info && keyOf(info)};
 }
 
 export type Exclusion = {project: Project; reason: 'manifest' | 'overlap'; message: string};
@@ -175,10 +181,11 @@ export type Exclusion = {project: Project; reason: 'manifest' | 'overlap'; messa
 // Discovery and the last synchronous save/launch check report the same
 // exclusions. Notify the host even if the picker will have no valid items.
 export function discover(folders: string[], inspect = resolveFolder, exclude?: (failure: Exclusion) => void,
-                         observe?: (roots: (Project | undefined)[]) => void) {
+                         observe?: (roots: (Project | undefined)[], manifests: Map<Project,BigIntStats>) => void) {
   const scan = () => {
     const problems: string[] = [], projects: Project[] = [];
     const observed = folders.map(inspect);
+    const manifests = new Map<Project,BigIntStats>();
     const roots = observed.filter((p): p is Project => !!p);
     for (const [i,p] of observed.entries()) if (!p) problems.push('Cannot resolve ' + folders[i]);
     const blocked = conflicts(roots.map(p => p.source));
@@ -190,15 +197,16 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
           ' in ' + project.folder + ' overlaps ' + other.source + ' in ' + other.folder + '.'};
       } else {
         try {
-          const file = lstatSync(path.join(project.root,manifest));
-          if (file.isFile() && file.nlink === 1) {projects.push(project); continue;}
+          const file = lstatSync(path.join(project.root,manifest),{bigint:true});
+          manifests.set(project,file);
+          if (file.isFile() && file.nlink === 1n) {projects.push(project); continue;}
         } catch { /* An unavailable manifest also ends the selection. */ }
         failure = {project, reason:'manifest', message:'Missing or unsafe mognitio.toml in ' + project.folder};
       }
       exclude?.(failure);
       problems.push(failure.message);
     }
-    observe?.(observed);
+    observe?.(observed,manifests);
     return {observed,projects,problems};
   };
   const {observed,projects,problems} = scan();

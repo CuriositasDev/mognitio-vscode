@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import {randomUUID} from 'node:crypto';
-import {constants, promises as fs} from 'node:fs';
+import type {BigIntStats} from 'node:fs';
 import {unsupportedEnvironment} from './policy';
-import {captureProtection, discover, type Exclusion, keyOf, listInputs, Project, resolveFolder, sameInputs, ubuntu} from './projectContext';
-import {documents, InputReview, ProjectState} from './projectHistory';
+import {captureProtection, discover, type Exclusion, listInputs, Project, resolveFolder, sameInputs, ubuntu} from './projectContext';
+import {documents, ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
 import {Cancelled, checkLocation, dirtyInputs, prepareInputs} from './projectSave';
@@ -27,7 +27,8 @@ function configuredPath(): string {
 }
 type Task = {
   command: ProjectCommand, project: Project, source: vscode.CancellationTokenSource,
-  supervisor?: ProjectSupervisor, cancel: () => void, protection?: Map<string,string>, failure?: string
+  supervisor?: ProjectSupervisor, cancel: () => void, failure?: string,
+  protection?: {areas: Map<string,string>, pending: Set<Promise<void>>, warning?: string}
 };
 
 export class ProjectCommands {
@@ -56,17 +57,18 @@ export class ProjectCommands {
 
   // Every discovery path can be the only witness to a retargeted alias.
   // Send each new observation once, in order, alongside the live folder list.
-  private protectOutputs(observed: (Project | undefined)[]): void {
+  private protectOutputs(observed: (Project | undefined)[], manifests: Map<Project,BigIntStats>): void {
     const builds = [...this.active.values()].filter(t => t.protection);
     if (!builds.length) return;
     try {
       const paths = folders();
       const areas = observed.map((project,i) => {
         if (!project) throw new Error('Cannot resolve ' + paths[i]);
-        return captureProtection(project);
+        return captureProtection(project,manifests.get(project));
       });
       for (const task of builds) {
-        const previous = task.protection!;
+        const protection = task.protection!;
+        const previous = protection.areas;
         const next = new Map<string,string>();
         const changed = areas.filter(area => {
           const identity = JSON.stringify(area);
@@ -74,12 +76,20 @@ export class ProjectCommands {
           return previous.get(area.folder) !== identity;
         }).map(area => ({...area,selected:area.folder === task.project.folder}));
         if (!changed.length && previous.size === next.size) continue;
-        task.protection = next;
-        void task.supervisor?.protect(changed,paths).catch(task.cancel);
+        protection.areas = next;
+        const check = task.supervisor!.protect(changed,paths).then(({warning}) => {
+          protection.warning ??= warning;
+        }, error => {
+          protection.warning ??= 'Cannot verify the protected workspace areas. ' + String(error);
+          task.cancel();
+        });
+        protection.pending.add(check);
+        void check.then(() => protection.pending.delete(check));
       }
     } catch (error) {
       for (const task of builds) {
         task.failure ??= 'Cannot verify the protected workspace areas. ' + String(error);
+        task.protection!.warning ??= task.failure;
         task.cancel();
       }
     }
@@ -119,7 +129,7 @@ export class ProjectCommands {
   };
 
   inspectWorkspace(paths = folders()) {
-    return discover(paths,this.inspectFolder,this.excluded, observed => this.protectOutputs(observed));
+    return discover(paths,this.inspectFolder,this.excluded, (roots,manifests) => this.protectOutputs(roots,manifests));
   }
 
   manifestFor(folder: string, key = this.roots.get(folder)?.key) {
@@ -176,11 +186,14 @@ export class ProjectCommands {
       }};
       this.active.set(project.key,task);
       try {
+        // Capture ownership in the selection turn, before progress setup or
+        // opening the directory can give an editor alias time to move.
+        const selection = this.stateFor(project).beginReview();
         await vscode.window.withProgress({location:vscode.ProgressLocation.Notification, cancellable:true,
           title:'Mognitio · ' + titleOf(command) + ' · ' + project.folder}, async (progress,token) => {
           const cancel = token.onCancellationRequested(task.cancel);
           const watch = setInterval(() => {if (!vscode.workspace.isTrusted) this.revoke();}, 250);
-          try {await this.perform(task, message => progress.report({message}));}
+          try {await this.perform(task,selection, message => progress.report({message}));}
           finally {clearInterval(watch); cancel.dispose();}
         });
       } finally {
@@ -204,7 +217,7 @@ export class ProjectCommands {
     }
   }
 
-  private async stateFor(project: Project): Promise<ProjectState> {
+  private stateFor(project: Project): ProjectState {
     for (const state of this.states.values()) {
       if (state.project.folder === project.folder && state.project.key !== project.key) {
         this.lostRoot(state.project);
@@ -213,18 +226,16 @@ export class ProjectCommands {
     const prior = this.states.get(project.key);
     if (prior?.project.folder === project.folder && prior.project.root === project.root) return prior;
     if (prior) this.lostRoot(prior.project);
-    const directory = await fs.open(project.root,constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try {
-      if (this.closed || keyOf(await directory.stat({bigint:true})) !== project.key) throw new Error('Project replaced.');
-      const state = new ProjectState(project,directory, current => {
-        if (!this.active.has(project.key)) this.drop(current);
-      },this.lostRoot,p => this.links?.invalidate(p.root,p.folder,p.key));
-      this.states.set(project.key,state);
-      return state;
-    } catch (e) {await directory.close(); throw e;}
+    const state = new ProjectState(project,undefined, current => {
+      if (!this.active.has(project.key)) this.drop(current);
+    },this.lostRoot,p => this.links?.invalidate(p.root,p.folder,p.key));
+    this.states.set(project.key,state);
+    return state;
   }
 
-  private async perform(task: Task, report: (message:string)=>void): Promise<void> {
+  private async perform(task: Task, selection: ReturnType<ProjectState['beginReview']>,
+                        report: (message:string)=>void): Promise<void> {
+    const {state,review,saved,initialRevision} = selection;
     const {command, project, source} = task;
     const {root,folder,key} = project;
     const token = source.token;
@@ -235,15 +246,13 @@ export class ProjectCommands {
       if (!folders().includes(folder)) throw new Error('The selected project was removed.');
     };
     guard();
-    const state = await this.stateFor(project);
-    const initialRevision = state.revision;
-    const saved = new Set<string>();
-    state.saved = saved;
-    const review = new InputReview(state);
-    state.review = review;
+    await state.openDirectory();
+    guard();
     checkLocation(state);
-    documents(project,review);
-    if (review.reset(await listInputs(root,state.manifestUnavailable))) state.revision++;
+    review.checkDrafts(documents(project,review));
+    const initial = await listInputs(root,state.manifestUnavailable);
+    await review.settled();
+    if (review.reset(initial)) state.revision++;
     const {history} = state;
     const verifyRoot = async () => {
       for (;;) {
@@ -258,11 +267,11 @@ export class ProjectCommands {
           this.drop(state);
           throw new Error('The selected project changed. Select the project again.');
         }
-        const protection = task.protection;
+        const areas = task.protection?.areas;
         await state.refresh();
         guard();
         const current = () => membership === this.workspaceGeneration && !state.observing &&
-          now.current(project) && protection === task.protection && !token.isCancellationRequested;
+          now.current(project) && areas === task.protection?.areas && !token.isCancellationRequested;
         if (current()) return current;
       }
     };
@@ -329,7 +338,7 @@ export class ProjectCommands {
       if (output) {
         // Start a fresh observation set at consent, including changes made
         // while the destination dialog was open.
-        task.protection = new Map();
+        task.protection = {areas:new Map(),pending:new Set()};
         this.inspectWorkspace();
       }
       break;
@@ -428,12 +437,24 @@ export class ProjectCommands {
       }
       const {snapshot,tracking,result} = run;
       if (result.status === 'cancelled' && task.failure) result.error ??= task.failure;
-      terminal.finish(result);
-      completed = true;
-      if (result.artifact && !result.cleanupPending && entry && generation === history.generation && !state.disposed) {
+      const protection = task.protection;
+      if (result.artifact && !protection?.warning && !result.cleanupPending && entry && generation === history.generation && !state.disposed) {
         try {await history.remember(result.artifact,generation);}
         catch {history.discard(result.artifact.path); terminal.note('Cannot verify this output for future replacement. Check the file.');}
       } else if (output && (result.cleanupPending || result.status === 'pending' || result.status === 'failed')) history.discard(output.path);
+      if (result.artifact && protection) {
+        // An update sent during rename or while retaining the output can
+        // finish after execute. Report it without undoing publication.
+        while (protection.pending.size) await Promise.all([...protection.pending]);
+        if (protection.warning) {
+          history.discard(result.artifact.path);
+          result.error = [result.error,'Published ' + result.artifact.path + '. ' + protection.warning +
+            ' Check the output before rebuilding. It will not be offered for replacement.'].filter(Boolean).join(' ');
+        }
+      }
+      task.protection = undefined;
+      terminal.finish(result);
+      completed = true;
       if (result.error || result.status === 'pending') {
         void vscode.window.showWarningMessage('Mognitio · ' + root + ' · ' + (result.error ?? 'Cleanup is pending.'));
       }
