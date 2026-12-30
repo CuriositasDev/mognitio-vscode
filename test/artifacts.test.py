@@ -187,6 +187,44 @@ class ArtifactsTests(unittest.TestCase):
             (future_workspace / "src").symlink_to(self.root, target_is_directory=True)
             target.revalidate([str(self.workspace), str(future_workspace)])
 
+    def test_retargeted_folder_conflict_can_be_rechecked_after_removal(self):
+        for protected in ("src/output", "mognitio.toml"):
+            for replace in (False, True):
+                with self.subTest(protected=protected, replace=replace):
+                    case = self.root / (protected.replace("/", "-") + str(replace))
+                    independent = case / "independent"
+                    (independent / "src").mkdir(parents=True)
+                    project = case / "project"
+                    (project / "src").mkdir(parents=True)
+                    alias = case / "alias"
+                    alias.symlink_to(independent, target_is_directory=True)
+                    output = project / protected
+                    first = self.target(output)
+                    if replace:
+                        previous = self.publish(first)
+                        first.close()
+                        target = self.target(output, previous=previous)
+                    else:
+                        target = first
+                    folders = [str(self.workspace), str(alias)]
+                    target.revalidate(folders)
+                    alias.unlink()
+                    alias.symlink_to(project, target_is_directory=True)
+
+                    with self.assertRaises(a.ArtifactsError) as conflict:
+                        target.revalidate(folders)
+                    self.assertEqual(getattr(conflict.exception, "workspace_folder", None), str(alias))
+                    with self.assertRaises(a.ArtifactsError):
+                        target.revalidate(folders, lambda: True)
+                    if replace:
+                        self.assertEqual(output.read_bytes(), self.generated.read_bytes())
+                    else:
+                        self.assertFalse(output.exists())
+
+                    target.revalidate([str(self.workspace)])
+                    self.publish(target)
+                    self.assertEqual(output.read_bytes(), self.generated.read_bytes())
+
     def test_removed_dangling_folder_is_dropped_before_protection_check(self):
         independent = self.root / "independent"
         (independent / "src").mkdir(parents=True)

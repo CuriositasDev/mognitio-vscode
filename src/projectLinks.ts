@@ -24,7 +24,7 @@ export class ProjectLinks implements vscode.Disposable {
   private results = new Map<vscode.Terminal, Result>();
   private subscriptions: vscode.Disposable[] = [];
   private disposed = false;
-  constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string) => void,
+  constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string, failure?: string) => void,
               private readonly manifestFor?: (folder: string, key: string) => ManifestObserver | undefined,
               private readonly checkWorkspace?: () => void) {
     const provider: vscode.TerminalLinkProvider<Link> = {
@@ -146,6 +146,7 @@ export class ProjectLinks implements vscode.Disposable {
     // bytes or initialization has not finished collecting its input records.
     if (kind === 'delete' && (known || ancestor || source)) {
       if (relative === '') this.loseMembership(state, 'The project root or workspace alias was removed.');
+      else if (relative === manifest) this.loseMembership(state, 'The project manifest was removed or replaced.', 'manifest');
       else this.retire(state, 'The project inputs were removed or replaced.');
       return;
     }
@@ -232,14 +233,14 @@ export class ProjectLinks implements vscode.Disposable {
     if (await this.checkProject(state)) this.retire(state, reason);
   }
 
-  private loseMembership(state: Result, reason: string): void {
+  private loseMembership(state: Result, reason: string, cause: 'root' | 'manifest' = 'root'): void {
     const root = state.root, folder = state.workspaceRoot, key = state.rootIdentity;
     if (root === undefined || folder === undefined || key === undefined) return;
     const siblings = [...this.results.values()].filter(result =>
       result.root === root && result.workspaceRoot === folder && result.rootIdentity === key);
     // Retire the whole membership before handing control back to the host.
     for (const sibling of siblings) this.retire(sibling, reason);
-    try {this.onMembershipLost?.(root, folder, key);}
+    try {this.onMembershipLost?.(root, folder, key, cause === 'manifest' ? reason : undefined);}
     catch { /* Link retirement must survive a host observer failure. */ }
   }
 

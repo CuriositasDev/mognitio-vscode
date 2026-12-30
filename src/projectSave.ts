@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {lstatSync, realpathSync, statSync} from 'node:fs';
 import {documents, ProjectState, verifiedSave} from './projectHistory';
-import {keyOf, listInputs, sameInputs, snapshot, stamp, type Inputs} from './projectContext';
+import {inspectInputs, keyOf, listInputs, sameInputs, snapshot, stamp, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {}
 export function chosen<T>(value: T | undefined): T {
@@ -73,6 +73,12 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       let stamps = await listInputs(root);
       await state.review?.settled();
       guard();
+      // Auto Save may have completed midway through enumeration. Collect
+      // the list and stamps together again before resetting the review.
+      if (items.some(i => !i.doc.isDirty)) {
+        if (revision !== state.revision) changed = true;
+        continue;
+      }
       if (state.review?.reset(stamps)) changed = true;
       if (items.some(i => !stamps.has(i.name))) throw new Error('An input is missing. Restore it or close the deleted document.');
       if (!unchanged(state, revision, items)) {changed = true; continue;}
@@ -88,15 +94,16 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
       // Save notifications span the operation, but stamps belong to this approval only.
       const accounted = new Set<string>();
       for (const item of items) {
-        let current: Map<string,string>;
+        let inputs: Awaited<ReturnType<typeof inspectInputs>>;
         let valid: (() => boolean) | undefined;
         for (;;) {
           valid = item.doc.isDirty ? await validate(false) : undefined;
-          current = await listInputs(root);
+          inputs = await inspectInputs(root);
           await state.review?.settled();
           guard();
           if (!valid || valid()) break;
         }
+        const current = inputs.stamps;
         if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version)) {
           changed = true; continue confirm;
         }
@@ -125,10 +132,18 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         // Notification and save accounting can outlive the full validation.
         // Recheck CLI and output conditions, then keep the remaining checks
         // synchronous with the save request.
-        valid = await validate(false);
-        guard();
+        for (;;) {
+          valid = await validate(false);
+          guard();
+          if (inputs.current()) break;
+          // An unrelated file can change a directory stamp. Re-enumerate
+          // asynchronously, then renew the grant only for identical inputs.
+          inputs = await inspectInputs(root);
+          guard();
+          if (!sameInputs(stamps,inputs.stamps)) {changed = true; continue confirm;}
+        }
         if (!unchanged(state,revision,items) || items.some(i => i.doc.isClosed || i.doc.version !== i.version) ||
-            (state.review && !state.review.matches(current)) || !sameInputs(stamps,current)) {
+            (state.review && !state.review.matches(inputs.stamps))) {
           changed = true; continue confirm;
         }
         if (!item.doc.isDirty) {saved.add(item.name); continue;}

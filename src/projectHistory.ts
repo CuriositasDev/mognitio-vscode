@@ -25,12 +25,24 @@ export function documents(project: Project): Map<string, vscode.TextDocument> {
 export class Candidates {
   generation = 0;
   private last?: string;
+  private lastDisk?: string;
   entry?: Entry;
   args: string[] = [];
   private outputs = new Map<string,{value: ArtifactIdentity, file: FileHandle}>();
 
   observe(text: string): void {
+    this.select(entryOf(text));
+  }
+  observeDisk(text: string, draft?: string): void {
     const entry = entryOf(text);
+    const key = entry && JSON.stringify(entry);
+    // A repeated disk read is not a transition away from an unsaved entry.
+    // Still account for a real intervening change before selecting the draft.
+    if (draft === undefined || (key && this.lastDisk !== undefined && key !== this.lastDisk)) this.select(entry);
+    if (key) this.lastDisk = key;
+    if (draft !== undefined) this.observe(draft);
+  }
+  private select(entry: Entry | undefined): void {
     if (entry) {
       const key = JSON.stringify(entry);
       if (this.last !== undefined && this.last !== key) this.forget();
@@ -228,15 +240,17 @@ export class ProjectState implements vscode.Disposable {
     this.executing?.manifestChanged?.(undefined);
   }
 
-  private enqueue(read: () => string | Promise<string>): void {
+  private enqueue(observation: string | Promise<string>, draft?: string): void {
     // Hold outstanding grants from receipt until every earlier observation
     // has been interpreted, including an entry change followed by a reversal.
     if (++this.pending === 1) this.executing?.observing?.(true);
     this.timeline = this.timeline.then(async () => {
       const generation = this.history.generation;
       try {
-        const text = await read();
-        if (!this.disposed) this.history.observe(text);
+        const text = await observation;
+        if (this.disposed) return;
+        if (typeof observation === 'string') this.history.observe(text);
+        else this.history.observeDisk(text,draft);
       } catch {
         if (!this.disposed) this.history.forget();
       }
@@ -265,23 +279,17 @@ export class ProjectState implements vscode.Disposable {
   readonly observeManifest: ManifestObserver = observation => {
     if (typeof observation !== 'string') void observation.catch(() => {});
     if (this.disposed) return;
-    this.enqueue(() => observation);
-    if (typeof observation === 'string') return;
+    if (typeof observation === 'string') return this.enqueue(observation);
     try {
-      const dirty = documents(this.project).get(manifest);
-      if (dirty?.isDirty) {
-        const text = dirty.getText();
-        this.enqueue(() => text);
-      }
+      const doc = documents(this.project).get(manifest);
+      this.enqueue(observation,doc?.isDirty ? doc.getText() : undefined);
     } catch {
       this.forgetEntry();
     }
   };
   async refresh(): Promise<void> {
-    const current = documents(this.project).get(manifest);
-    if (current?.isDirty) {
-      this.observeManifest(current.getText());
-    } else this.disk();
+    // Establish the disk baseline even when the command starts with a draft.
+    this.disk();
     await this.settled();
     if (keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
   }

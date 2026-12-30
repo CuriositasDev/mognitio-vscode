@@ -87,15 +87,18 @@ def _inside(path, root):
     return path == root or root in path.parents
 
 
+def _workspace_failure(folder, message):
+    # Only the host knows whether the failing folder is still in the workspace.
+    failure = ArtifactsError(message)
+    failure.workspace_folder = folder
+    return failure
+
+
 def _workspace_path(folder, path):
     try:
         return _resolved(path)
     except (ArtifactsError, OSError, RuntimeError) as error:
-        # Keep the failing folder separate from the user-facing error. Only
-        # the host knows if it has since been removed from this workspace.
-        failure = ArtifactsError(f"Cannot resolve workspace folder {folder}: {error}")
-        failure.workspace_folder = folder
-        raise failure from error
+        raise _workspace_failure(folder, f"Cannot resolve workspace folder {folder}: {error}") from error
 
 
 def _workspace_contains(path, folders):
@@ -470,10 +473,10 @@ class OutputTarget:
                 root = _absolute(folder)
                 source = root / "src"
                 if source.exists() and _id_key(source.stat()) in ancestors:
-                    raise ArtifactsError("Output is inside a protected workspace input area")
+                    raise _workspace_failure(folder, "Output is inside a protected workspace input area")
                 for protected in (source, root / "mognitio.toml"):
                     if _inside(self.path, protected) or _inside(output_real, _workspace_path(folder, protected)):
-                        raise ArtifactsError("Output is inside a protected workspace input area")
+                        raise _workspace_failure(folder, "Output is inside a protected workspace input area")
             existing = self._existing()
             if self.previous is None:
                 if existing is not None:
