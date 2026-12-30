@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {constants, promises as fs} from 'node:fs';
 import {unsupportedEnvironment} from './policy';
 import {discover, keyOf, listInputs, Project, sameInputs, ubuntu} from './projectContext';
-import {documents, ProjectState} from './projectHistory';
+import {documents, InputReview, ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
 import {Cancelled, checkLocation, prepareInputs} from './projectSave';
@@ -41,20 +41,30 @@ export class ProjectCommands {
 
   foldersChanged(event: vscode.WorkspaceFoldersChangeEvent): void {
     this.workspaceGeneration++;
-    // Removal cannot enlarge another project's protected area. Additions
-    // must reach the process holding the destination, even after a grant.
-    if (event.added.length) {
-      for (const task of this.active.values()) {
-        if (!task.publishing || !task.supervisor) continue;
-        if (event.added.some(f => f.uri.scheme !== 'file' || f.uri.authority)) task.cancel();
-        else void task.supervisor.protect(event.added.map(f => f.uri.fsPath)).catch(task.cancel);
-      }
+    // Send a complete snapshot so a removed alias is never needed to
+    // resolve the remaining protected areas. Keep additions for overlap checks.
+    for (const task of this.active.values()) {
+      if (!task.publishing || !task.supervisor) continue;
+      try {
+        void task.supervisor.protect(event.added.map(f => f.uri.fsPath),folders()).catch(task.cancel);
+      } catch {task.cancel();}
     }
     for (const removed of event.removed) {
       for (const task of this.active.values()) if (task.project.folder === removed.uri.fsPath) task.cancel();
       for (const state of this.states.values()) if (state.project.folder === removed.uri.fsPath) this.drop(state);
     }
   }
+  // Root evidence from any component ends the same membership. Never
+  // revoke a newer project that happens to reuse an old display path.
+  private lostRoot = ({root,folder,key}: Pick<Project,'root'|'folder'|'key'>): void => {
+    const matches = (p: Project) => p.folder === folder && p.root === root;
+    const task = this.active.get(key);
+    if (task && matches(task.project)) task.cancel();
+    const state = this.states.get(key);
+    if (state && matches(state.project)) this.drop(state);
+    this.links?.invalidate(root,folder,key);
+  };
+
   private drop(state: ProjectState): void {
     if (this.states.get(state.project.key) === state) this.states.delete(state.project.key);
     state.dispose();
@@ -115,6 +125,7 @@ export class ProjectCommands {
         const state = this.states.get(project.key);
         if (state) {
           state.saved = undefined;
+          state.review = undefined;
           if (!state.history.retained) this.drop(state);
         }
       }
@@ -131,20 +142,18 @@ export class ProjectCommands {
   private async stateFor(project: Project): Promise<ProjectState> {
     for (const state of this.states.values()) {
       if (state.project.folder === project.folder && state.project.key !== project.key) {
-        this.active.get(state.project.key)?.cancel();
-        this.links?.invalidate(state.project.root);
-        this.drop(state);
+        this.lostRoot(state.project);
       }
     }
     const prior = this.states.get(project.key);
     if (prior?.project.folder === project.folder && prior.project.root === project.root) return prior;
-    if (prior) this.drop(prior);
+    if (prior) this.lostRoot(prior.project);
     const directory = await fs.open(project.root,constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try {
       if (this.closed || keyOf(await directory.stat({bigint:true})) !== project.key) throw new Error('Project replaced.');
       const state = new ProjectState(project,directory, current => {
         if (!this.active.has(project.key)) this.drop(current);
-      });
+      },this.lostRoot);
       this.states.set(project.key,state);
       return state;
     } catch (e) {await directory.close(); throw e;}
@@ -164,12 +173,18 @@ export class ProjectCommands {
     const initialRevision = state.revision;
     const saved = new Set<string>();
     state.saved = saved;
+    const review = new InputReview();
+    state.review = review;
+    checkLocation(state);
+    if (review.reset(await listInputs(root))) state.revision++;
     const {history} = state;
     const verifyRoot = async () => {
       for (;;) {
         guard();
         const membership = this.workspaceGeneration;
+        checkLocation(state);
         const now = await discover(folders());
+        checkLocation(state);
         guard();
         if (membership !== this.workspaceGeneration) continue;
         if (!now.projects.some(p => p.key === key && p.root === root && p.folder === folder && p.source === project.source)) {
@@ -178,7 +193,8 @@ export class ProjectCommands {
         }
         await state.refresh();
         guard();
-        if (membership === this.workspaceGeneration) return () => membership === this.workspaceGeneration;
+        const current = () => membership === this.workspaceGeneration && !state.observing && now.current(this.lostRoot);
+        if (current()) return current;
       }
     };
     await verifyRoot();
@@ -188,7 +204,13 @@ export class ProjectCommands {
     if (pending) throw new Error(pending);
     const cliPath = configuredPath();
     const id = randomUUID();
-    const sup = task.supervisor = new ProjectSupervisor(this.extensionPath,root,id);
+    const sup = task.supervisor = new ProjectSupervisor(this.extensionPath,root,id, reason => {
+      if (reason === 'root') this.lostRoot(project);
+      else {
+        history.forget();
+        this.links?.invalidate(root,folder,key);
+      }
+    });
     const cli = await sup.inspectCli(cliPath,folders()).catch(error => {
       guard();
       throw new Error('CLI check failed: ' + error.message);
@@ -227,7 +249,7 @@ export class ProjectCommands {
     }
     checkSelection();
     report('Checking inputs');
-    const links = this.links ??= new ProjectLinks();
+    const links = this.links ??= new ProjectLinks((root,folder,key) => this.lostRoot({root,folder,key}));
     const terminal = new ProjectTerminal('Mognitio · ' + titleOf(command) + ' · ' + folder + ' · ' + id.slice(0,6),
       links,sup,task.cancel);
     let completed = false;
@@ -254,6 +276,9 @@ export class ProjectCommands {
         };
         const tracking: NonNullable<ProjectState['executing']> = {
           stamps:snapshot.stamps, changed:false,
+          observing: pending => {
+            if (task.publishing) void sup.observing(pending).catch(task.cancel);
+          },
           manifestChanged: current => {
             if (task.publishing && (generation !== history.generation ||
                 JSON.stringify(entry) !== JSON.stringify(current))) task.cancel();
@@ -265,10 +290,11 @@ export class ProjectCommands {
           beforeLaunch: () => {
             checkSelection();
             checkLocation(state);
-            return snapshot.current() && !tracking.changed &&
+            return snapshot.current() && !review.changed && !tracking.changed &&
               state.revision === revision && ![...documents(project).values()].some(doc => doc.isDirty);
           },
           started: () => {
+            state.review = undefined;
             report('Running');
             if (command === 'run') {
               if (entry && history.generation === generation && !state.disposed) history.args = args;
@@ -278,10 +304,12 @@ export class ProjectCommands {
           stream:terminal.stream,
           beforeStage: checkDestination,
           beforePublication: checkDestination,
-          beforeCommit: () => {
-            checkSelection();
-            checkLocation(state);
-            return task.publishing === true;
+          beforeCommit: async () => {
+            if (!task.publishing) return false;
+            // Recheck aliases and drain all manifest reads, including any
+            // observations queued while the supervisor checked its inputs.
+            await checkDestination();
+            return !state.observing && !token.isCancellationRequested;
           }
         });
         return {snapshot,tracking,result};

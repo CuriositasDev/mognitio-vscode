@@ -24,7 +24,7 @@ export class ProjectLinks implements vscode.Disposable {
   private results = new Map<vscode.Terminal, Result>();
   private subscriptions: vscode.Disposable[] = [];
   private disposed = false;
-  constructor() {
+  constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string) => void) {
     const provider: vscode.TerminalLinkProvider<Link> = {
       provideTerminalLinks: context => this.provide(context),
       handleTerminalLink: link => this.follow(link),
@@ -36,7 +36,7 @@ export class ProjectLinks implements vscode.Disposable {
     this.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(event => {
       for (const state of this.results.values()) {
         if (state.workspaceRoot && event.removed.some(folder => path.resolve(folder.uri.fsPath) === state.workspaceRoot)) {
-          this.retire(state, 'The project workspace was removed.');
+          this.loseMembership(state, 'The project workspace was removed.');
         }
       }
     }));
@@ -57,7 +57,7 @@ export class ProjectLinks implements vscode.Disposable {
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(state.root!), '**/*'));
     state.watchers.push(watcher, watcher.onDidChange(uri => this.diskChanged(state, uri, 'change')),
       watcher.onDidCreate(uri => this.diskChanged(state, uri, 'create')), watcher.onDidDelete(uri => this.diskChanged(state, uri, 'delete')));
-    void this.initialize(state, stderr, inputs, new Map(launch.stamps)).catch(() => this.retire(state, 'The compiler inputs could not be verified.'));
+    void this.initialize(state, stderr, inputs, new Map(launch.stamps)).catch(() => this.inputFailure(state, 'The compiler inputs could not be verified.'));
   }
 
   private async initialize(state: Result, stderr: string, inputs: ReadonlyMap<string, Buffer>,
@@ -76,7 +76,7 @@ export class ProjectLinks implements vscode.Disposable {
       }
       const observed = await this.readInput(root, name);
       if (!this.current(state)) return;
-      if (observed.identity !== expected.get(name) || observed.hash !== digest(original)) {this.retire(state, 'The compiler inputs changed.'); return;}
+      if (observed.identity !== expected.get(name) || observed.hash !== digest(original)) {await this.inputFailure(state, 'The compiler inputs changed.'); return;}
       records.push(observed);
     }
     if (!this.current(state)) return;
@@ -139,16 +139,22 @@ export class ProjectLinks implements vscode.Disposable {
     // Deletion is evidence of lost continuity, even if a replacement has equal
     // bytes or initialization has not finished collecting its input records.
     if (kind === 'delete' && (known || ancestor || source)) {
-      this.retire(state, 'The project inputs were removed or replaced.'); return;
+      if (relative === '') this.loseMembership(state, 'The project root or workspace alias was removed.');
+      else this.retire(state, 'The project inputs were removed or replaced.');
+      return;
     }
     if (!known && !ancestor && source) {
       this.retire(state, 'The compiler source collection changed.'); return;
     }
-    if (!state.inputs) return; // Initialization checks the full set before rendering.
+    if (!state.inputs) {
+      // Root and alias events can reveal membership loss before input records exist.
+      if (relative === '') state.pending = (state.pending ?? Promise.resolve()).then(async () => {await this.checkProject(state);});
+      return;
+    }
     // A delayed save notification with the original full identity is harmless.
     // Navigation must also observe this newly queued work before any side effect.
     state.pending = (state.pending ?? Promise.resolve()).then(async () => {await this.check(state);})
-      .catch(() => {this.retire(state, 'The compiler inputs could not be verified.');});
+      .catch(() => this.inputFailure(state, 'The compiler inputs could not be verified.'));
   }
 
   private current(state: Result): boolean {
@@ -161,20 +167,25 @@ export class ProjectLinks implements vscode.Disposable {
   private async checkProject(state: Result): Promise<boolean> {
     if (!this.current(state) || !state.root || !state.workspaceRoot) return false;
     const root = state.root, workspaceRoot = state.workspaceRoot, expected = state.rootIdentity;
-    const rootStat = await fs.lstat(root, {bigint: true});
-    if (!this.current(state)) return false;
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || keyOf(rootStat) !== expected ||
-        await fs.realpath(root) !== root) throw Error('Changed launch root');
-    if (!this.current(state)) return false;
-    // A document with the workspace URI is reusable only while that alias still
-    // belongs to the launched project, even when another project has equal bytes.
-    const resolved = await fs.realpath(workspaceRoot);
-    if (!this.current(state)) return false;
-    if (resolved !== root) throw Error('Changed workspace alias');
-    const workspaceStat = await fs.stat(workspaceRoot, {bigint: true});
-    if (!this.current(state)) return false;
-    if (!workspaceStat.isDirectory() || keyOf(workspaceStat) !== expected) throw Error('Changed workspace project');
-    return this.current(state);
+    try {
+      const rootStat = await fs.lstat(root, {bigint: true});
+      if (!this.current(state)) return false;
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || keyOf(rootStat) !== expected ||
+          await fs.realpath(root) !== root) throw Error('Changed launch root');
+      if (!this.current(state)) return false;
+      // A document with the workspace URI is reusable only while that alias still
+      // belongs to the launched project, even when another project has equal bytes.
+      const resolved = await fs.realpath(workspaceRoot);
+      if (!this.current(state)) return false;
+      if (resolved !== root) throw Error('Changed workspace alias');
+      const workspaceStat = await fs.stat(workspaceRoot, {bigint: true});
+      if (!this.current(state)) return false;
+      if (!workspaceStat.isDirectory() || keyOf(workspaceStat) !== expected) throw Error('Changed workspace project');
+      return this.current(state);
+    } catch {
+      if (this.current(state)) this.loseMembership(state, 'The project root or workspace alias no longer matches this result.');
+      return false;
+    }
   }
 
   private async check(state: Result): Promise<boolean> {
@@ -197,7 +208,25 @@ export class ProjectLinks implements vscode.Disposable {
         }
       }
       return await this.checkProject(state);
-    } catch {this.retire(state, 'The project inputs no longer match this result.'); return false;}
+    } catch {await this.inputFailure(state, 'The project inputs no longer match this result.'); return false;}
+  }
+
+  private async inputFailure(state: Result, reason: string): Promise<void> {
+    if (!this.current(state)) return;
+    // A missing input may be the first symptom of root or alias replacement.
+    // Preserve command history for ordinary source changes only.
+    if (await this.checkProject(state)) this.retire(state, reason);
+  }
+
+  private loseMembership(state: Result, reason: string): void {
+    const root = state.root, folder = state.workspaceRoot, key = state.rootIdentity;
+    if (root === undefined || folder === undefined || key === undefined) return;
+    const siblings = [...this.results.values()].filter(result =>
+      result.root === root && result.workspaceRoot === folder && result.rootIdentity === key);
+    // Retire the whole membership before handing control back to the host.
+    for (const sibling of siblings) this.retire(sibling, reason);
+    try {this.onMembershipLost?.(root, folder, key);}
+    catch { /* Link retirement must survive a host observer failure. */ }
   }
 
   private async guarded<T>(state: Result, generation: number, action: (revision: number) => T,
@@ -233,7 +262,7 @@ export class ProjectLinks implements vscode.Disposable {
     state.timer = setTimeout(() => {
       state.timer = undefined;
       const generation = state.generation;
-      void this.guarded(state, generation, () => this.render(state)).catch(() => this.retire(state, 'The compiler inputs could not be verified.'));
+      void this.guarded(state, generation, () => this.render(state)).catch(() => this.inputFailure(state, 'The compiler inputs could not be verified.'));
     }, 25);
   }
 
@@ -309,15 +338,19 @@ export class ProjectLinks implements vscode.Disposable {
         return true;
       }, verify);
       if (!selected?.value) refuse();
-    } catch {this.retire(state, 'The source could not be verified or opened.'); refuse();}
+    } catch {await this.inputFailure(state, 'The source could not be verified or opened.'); refuse();}
   }
 
   invalidateAll(): void {
     for (const state of this.results.values()) this.retire(state, 'Workspace trust changed.');
   }
-  invalidate(root: string): void {
+  invalidate(root: string, folder?: string, key?: string): void {
     const resolved = path.resolve(root);
-    for (const state of this.results.values()) if (state.root === resolved) this.retire(state, 'The project operation is no longer current.');
+    for (const state of this.results.values()) {
+      if (state.root === resolved && (!folder || folder === state.workspaceRoot) && (!key || key === state.rootIdentity)) {
+        this.retire(state, 'The project operation is no longer current.');
+      }
+    }
   }
   private retire(state: Result, reason: string): void {
     if (state.reason) return;

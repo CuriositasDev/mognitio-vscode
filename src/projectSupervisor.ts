@@ -34,7 +34,7 @@ export interface ExecutionResult {
 }
 export interface ExecutionHooks {
   beforeLaunch?(): boolean;
-  beforeCommit?(): boolean;
+  beforeCommit?(): boolean | Promise<boolean>;
   started?(): void;
   stream?(stream: 'stdout' | 'stderr', bytes: Buffer): void;
   beforeStage?(): Promise<string[]>;
@@ -57,7 +57,8 @@ export class ProjectSupervisor {
   private exited: Promise<void>;
   private closeResolve!: () => void;
 
-  constructor(extensionPath: string, readonly root: string, readonly operationId: string) {
+  constructor(extensionPath: string, readonly root: string, readonly operationId: string,
+              private invalidated?: (reason: 'root' | 'entry') => void) {
     this.exited = new Promise(resolve => this.closeResolve = resolve);
     this.child = spawn('/usr/bin/python3', ['-I', '-B', join(extensionPath, 'runtime', 'supervisor.py'), root, operationId],
       {stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true});
@@ -123,8 +124,12 @@ export class ProjectSupervisor {
 
   endInput(): void {void this.request('eof', {}).catch(() => {});}
 
-  protect(added: string[]): Promise<void> {
-    return this.request('protect', {added});
+  protect(added: string[], workspaceFolders: string[]): Promise<void> {
+    return this.request('protect', {added,workspaceFolders});
+  }
+
+  observing(pending: boolean): Promise<void> {
+    return this.request('observing', {pending});
   }
 
   async cancel(): Promise<void> {
@@ -175,14 +180,20 @@ export class ProjectSupervisor {
         this.pendingRequests.delete(message.seq);
         if (message.error) task.reject(new Error(message.error));
         else task.resolve(message.result);
-      } else if (message.type === 'launch' || message.type === 'commit') {
-        // The caller checks live editor state synchronously in this turn.
-        const commit = message.type === 'commit';
-        const check = commit ? this.hooks?.beforeCommit : this.hooks?.beforeLaunch;
+      } else if (message.type === 'invalidated' && (message.reason === 'root' || message.reason === 'entry')) {
+        this.invalidated?.(message.reason);
+      } else if (message.type === 'launch') {
         let allowed = false;
-        try {allowed = this.hooks !== undefined && (!check || check());} catch { /* Deny stale approvals. */ }
-        if (commit) this.commitGranted = allowed;
-        void this.request(message.type, {allowed}).catch(() => {});
+        try {allowed = !!this.hooks && (!this.hooks.beforeLaunch || this.hooks.beforeLaunch());} catch { /* Deny stale approvals. */ }
+        void this.request('launch', {allowed}).catch(() => {});
+      } else if (message.type === 'commit') {
+        void (async () => {
+          let allowed = false;
+          try {allowed = !!this.hooks && (!this.hooks.beforeCommit || await this.hooks.beforeCommit());} catch { /* Deny stale approvals. */ }
+          if (this.ended) return;
+          this.commitGranted = allowed;
+          await this.request('commit', {allowed}).catch(() => {});
+        })();
       } else if (message.type === 'started') {
         this.hooks?.started?.();
       } else if (message.type === 'stream' && ['stdout', 'stderr'].includes(message.stream)) {

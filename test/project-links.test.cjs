@@ -9,7 +9,7 @@ const source = buildSync({entryPoints:['src/projectLinks.ts'],bundle:true,platfo
 const tick=()=>new Promise(resolve=>setTimeout(resolve,5));
 async function until(condition){for(let i=0;i<300;i++){if(condition())return;await tick();}throw Error('Result timed out');}
 function event(){const listeners=new Set();return {on:f=>{listeners.add(f);return {dispose(){listeners.delete(f);}};},fire:value=>{for(const f of listeners)f(value);},get size(){return listeners.size;}};}
-async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type: invalid value [bytes 4,5)\n',workspaceAlias=false,beforeAttach,beforeInputRead}={}){
+async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type: invalid value [bytes 4,5)\n',workspaceAlias=false,beforeAttach,beforeInputRead,onMembershipLost}={}){
  const root=await fs.mkdtemp('/tmp/mognitio-project-links-');await fs.mkdir(path.join(root,'src'));
  await fs.writeFile(path.join(root,'src/a.mgn'),text);await fs.writeFile(path.join(root,'mognitio.toml'),'[project]\n');
  t.after(()=>fs.rm(root,{recursive:true,force:true}));
@@ -41,7 +41,9 @@ async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type
  }};
  const mod=new Module('project-links');mod.require=id=>id==='vscode'?vscode:id==='node:fs/promises'?instrumentedFs:require(id);
  mod._compile(source,'project-links.cjs');
- const links=new mod.exports.ProjectLinks(),terminal={name:'owned'},inputs=new Map([['mognitio.toml',Buffer.from('[project]\n')],['src/a.mgn',Buffer.from(text)]]);
+ const losses=[];const links=new mod.exports.ProjectLinks((root,folder,key)=>{
+  losses.push({root,folder,key});onMembershipLost?.(root,folder,key);
+ }),terminal={name:'owned'},inputs=new Map([['mognitio.toml',Buffer.from('[project]\n')],['src/a.mgn',Buffer.from(text)]]);
  t.after(()=>links.dispose());
  const keyOf=st=>st.dev+':'+st.ino;
  const stamp=st=>[keyOf(st),st.size,st.ctimeNs,st.mtimeNs,st.mode,st.nlink].join(':');
@@ -49,9 +51,18 @@ async function harness(t,{cols=80,text='😀ab',stderr='mgn: src/a.mgn:1:2: type
  for(const name of inputs.keys())launch.stamps.set(name,stamp(await fs.lstat(path.join(root,name),{bigint:true})));
  if(beforeAttach)await beforeAttach({root,workspaceRoot,launch});
  links.attach(terminal,root,stderr,inputs,s=>{output+=s;},cols,()=>valid,workspaceRoot,launch);
- return {links,terminal,root,workspaceRoot,workspace,provider,editor,change,folders,closed,diskChange,diskCreate,diskDelete,
+ function attachResult(options={}){
+  const terminal={name:'additional'},selectedRoot=options.root??root,folder=options.workspaceRoot??workspaceRoot;
+  let output='';
+  links.attach(terminal,selectedRoot,stderr,options.inputs??inputs,value=>{output+=value;},cols,()=>valid,folder,options.launch??launch);
+  return {terminal,get output(){return output;},
+   async ready(){await until(()=>output.includes('Mognitio compiler locations'));},
+   async link(){const line=output.split('\r\n').filter(value=>value.startsWith('M')&&!value.startsWith('Mognitio')).at(-1);
+    return (await provider.provideTerminalLinks({terminal,line}))[0];}};
+ }
+ return {links,terminal,root,workspaceRoot,workspace,provider,launch,inputs,losses,attachResult,editor,change,folders,closed,diskChange,diskCreate,diskDelete,
   get output(){return output;},get warnings(){return warning;},get opened(){return opened;},get shown(){return shown;},
-  get watchDisposed(){return watchDisposed;},set valid(v){valid=v;},set holdOpen(v){holdOpen=v;},set holdShow(v){holdShow=v;},set onStat(v){onStat=v;},set onTextRead(v){onTextRead=v;},
+  get watchDisposed(){return watchDisposed;},set valid(v){valid=v;},set holdOpen(v){holdOpen=v;},set holdShow(v){holdShow=v;},set onStat(v){onStat=v;},set onTextRead(v){onTextRead=v;},set beforeInputRead(v){beforeInputRead=v;},
   async ready(){await until(()=>output.includes('Mognitio compiler locations'));},
   lines(){return output.split('\r\n').filter(line=>line.startsWith('M')&&!line.startsWith('Mognitio'));},
   async link(line){return (await provider.provideTerminalLinks({terminal,line:line??this.lines().at(-1)}))[0];}};
@@ -344,4 +355,94 @@ test('a directory-only source notification during the last check requires a fres
  await h.provider.handleTerminalLink(link);
  assert(created);assert.equal(h.editor.selection,null);assert.equal(h.editor.revealed,undefined);
  assert.match(h.warnings.at(-1),/Run the command again/);
+});
+
+async function replaceRoot(h,t) {
+ const old=h.root+'.original';await fs.rename(h.root,old);t.after(()=>fs.rm(old,{recursive:true,force:true}));
+ await fs.mkdir(path.join(h.root,'src'),{recursive:true});await fs.writeFile(path.join(h.root,'mognitio.toml'),'[project]\n');
+ await fs.writeFile(path.join(h.root,'src/a.mgn'),'😀ab');
+ return async()=>{await fs.rm(h.root,{recursive:true,force:true});await fs.rename(old,h.root);};
+}
+test('one click detecting root identity loss retires sibling terminals before restoration',async t=>{
+ const h=await harness(t);await h.ready();const sibling=h.attachResult();await sibling.ready();
+ const originalLink=await h.link(),siblingLink=await sibling.link(),restore=await replaceRoot(h,t);
+ await h.provider.handleTerminalLink(originalLink);
+ assert(h.links.results.get(sibling.terminal).reason);
+ assert.deepEqual(h.losses,[{root:h.root,folder:h.workspaceRoot,key:h.launch.key}]);
+ await restore();await h.provider.handleTerminalLink(siblingLink);
+ assert.equal(h.shown,0);assert.equal(h.opened,0);
+});
+test('alias identity loss retires exactly its membership and preserves other projects and aliases',async t=>{
+ const h=await harness(t,{workspaceAlias:true});await h.ready();const sibling=h.attachResult();await sibling.ready();
+ const direct=h.attachResult({workspaceRoot:h.root});await direct.ready();
+ const other=await harness(t);await other.ready();
+ const distinct=h.attachResult({root:other.root,workspaceRoot:other.root,launch:other.launch,inputs:other.inputs});await distinct.ready();
+ const link=await h.link();await retargetWorkspace(h);await h.provider.handleTerminalLink(link);
+ assert(h.links.results.get(sibling.terminal).reason);
+ assert.equal(h.links.results.get(direct.terminal).reason,undefined);
+ assert.equal(h.links.results.get(distinct.terminal).reason,undefined);
+ assert.deepEqual(h.losses,[{root:h.root,folder:h.workspaceRoot,key:h.launch.key}]);
+ await h.provider.handleTerminalLink(await direct.link());await h.provider.handleTerminalLink(await distinct.link());
+ assert.equal(h.shown,2);
+});
+test('initialization identity loss retires older results and notifies the host once',async t=>{
+ const h=await harness(t);await h.ready();await replaceRoot(h,t);
+ const pending=h.attachResult();await until(()=>h.links.results.get(pending.terminal).reason);
+ assert(h.links.results.get(h.terminal).reason);
+ assert.deepEqual(h.losses,[{root:h.root,folder:h.workspaceRoot,key:h.launch.key}]);
+});
+test('root deletion notifies the host only after siblings are synchronously retired',async t=>{
+ let h,sibling,callback=false;
+ h=await harness(t,{onMembershipLost:()=>{
+  callback=true;assert(h.links.results.get(h.terminal).reason);assert(h.links.results.get(sibling.terminal).reason);
+ }});
+ await h.ready();sibling=h.attachResult();await sibling.ready();
+ h.diskDelete.fire({scheme:'file',fsPath:h.root});
+ assert(callback);assert.equal(h.losses.length,1);
+ assert.equal(h.links.results.get(h.terminal).root,undefined);assert.equal(h.links.results.get(sibling.terminal).root,undefined);
+});
+test('ordinary input edits and deletion do not notify project history invalidation',async t=>{
+ for(const mode of ['edit','delete','replace']){
+  const h=await harness(t);await h.ready();const link=await h.link(),input=path.join(h.root,'src/a.mgn');
+  if(mode==='edit')h.change.fire({document:{uri:{scheme:'file',fsPath:input}},contentChanges:[{text:'new'}]});
+  else if(mode==='delete')h.diskDelete.fire({scheme:'file',fsPath:input});
+  else{await fs.rename(input,input+'.original');await fs.writeFile(input,'😀ab');await h.provider.handleTerminalLink(link);}
+  assert(h.links.results.get(h.terminal).reason);assert.deepEqual(h.losses,[]);
+ }
+});
+
+test('root replacement discovered through an initialization input mismatch retires siblings',async t=>{
+ const h=await harness(t);await h.ready();let replaced=false;
+ h.beforeInputRead=async()=>{await replaceRoot(h,t);replaced=true;};
+ const pending=h.attachResult();await until(()=>h.links.results.get(pending.terminal).reason);
+ assert(replaced);assert(h.links.results.get(h.terminal).reason);
+ assert.deepEqual(h.losses,[{root:h.root,folder:h.workspaceRoot,key:h.launch.key}]);
+});
+test('a root lost while opening one result invalidates other terminals and notifies once',async t=>{
+ const h=await harness(t);await h.ready();const sibling=h.attachResult();await sibling.ready();
+ const link=await h.link();let resume;h.holdOpen=new Promise(resolve=>{resume=resolve;});
+ const click=h.provider.handleTerminalLink(link);await until(()=>h.opened===1);
+ const old=h.root+'.original';await fs.rename(h.root,old);t.after(()=>fs.rm(old,{recursive:true,force:true}));
+ resume();await click;
+ assert(h.links.results.get(sibling.terminal).reason);assert.equal(h.shown,0);
+ assert.deepEqual(h.losses,[{root:h.root,folder:h.workspaceRoot,key:h.launch.key}]);
+});
+test('a root event can expose membership loss while another terminal is initializing',async t=>{
+ const h=await harness(t);await h.ready();let entered=false,resume;
+ const held=new Promise(resolve=>{resume=resolve;});
+ h.beforeInputRead=async()=>{entered=true;await held;};
+ const pending=h.attachResult();await until(()=>entered);await replaceRoot(h,t);
+ h.diskChange.fire({scheme:'file',fsPath:h.root});
+ await until(()=>h.losses.length===1);
+ assert(h.links.results.get(h.terminal).reason);assert(h.links.results.get(pending.terminal).reason);
+ resume();await tick();assert.equal(pending.output,'');assert.equal(h.losses.length,1);
+});
+test('membership loss prevents a pending sibling open from reviving after root restoration',async t=>{
+ const h=await harness(t);await h.ready();const sibling=h.attachResult();await sibling.ready();
+ const firstLink=await h.link(),siblingLink=await sibling.link();let resume;
+ h.holdOpen=new Promise(resolve=>{resume=resolve;});
+ const pending=h.provider.handleTerminalLink(siblingLink);await until(()=>h.opened===1);
+ const restore=await replaceRoot(h,t);await h.provider.handleTerminalLink(firstLink);
+ await restore();resume();await pending;
+ assert.equal(h.shown,0);assert.equal(h.editor.selection,null);assert.equal(h.losses.length,1);
 });

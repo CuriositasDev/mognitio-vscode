@@ -1,12 +1,12 @@
 import * as path from 'node:path';
-import {constants, promises as fs, type BigIntStats} from 'node:fs';
+import {constants, promises as fs, realpathSync, statSync, type BigIntStats} from 'node:fs';
 import type {parse as ParseToml} from 'smol-toml' with {'resolution-mode': 'import'};
 const {parse}: {parse: typeof ParseToml} = require('smol-toml');
 import {conflicts, contains} from './policy';
 
 export const manifest = 'mognitio.toml';
 export type Entry = {name: string, root_namespace: string};
-export type Project = {folder: string, root: string, key: string, source: string};
+export type Project = {folder: string, root: string, key: string, source: string, sourceKey?: string};
 export type Inputs = {files: Map<string, Buffer>, stamps: Map<string, string>};
 
 export function supportedOS(release: string): boolean {
@@ -56,21 +56,43 @@ export function relativeInput(p: Project, file: string): string | undefined {
 }
 export function missing(e: unknown): boolean {return (e as NodeJS.ErrnoException)?.code === 'ENOENT';}
 
-export async function discover(folders: string[]): Promise<{projects: Project[], problems: string[]}> {
-  const problems: string[] = [];
-  const roots: Project[] = [];
-  for (const folder of folders) {
+// Only the workspace roots and their immediate src entries are inspected
+// synchronously. A folder event alone cannot detect a retargeted alias.
+function resolveFolder(folder: string): Project | undefined {
+  try {
+    const root = realpathSync.native(folder);
+    const key = keyOf(statSync(root,{bigint:true}));
+    const source = path.join(root,'src');
     try {
-      const root = await fs.realpath(folder);
-      const key = keyOf(await fs.stat(root, {bigint:true}));
-      const source = path.join(root, 'src');
-      const resolved = await fs.realpath(source).catch(error => {
-        if (!missing(error)) throw error;
-        return source;
-      });
-      roots.push({root, folder, key, source: resolved});
-    } catch {problems.push('Cannot resolve ' + folder);}
+      const resolved = realpathSync.native(source);
+      return {folder,root,key,source:resolved,sourceKey:keyOf(statSync(resolved,{bigint:true}))};
+    } catch (e) {
+      if (!missing(e)) throw e;
+      return {folder,root,key,source};
+    }
+  } catch {return undefined;}
+}
+
+export async function discover(folders: string[]) {
+  const problems: string[] = [];
+  const observed = folders.map(resolveFolder);
+  const roots: Project[] = [];
+  for (const [i, root] of observed.entries()) {
+    if (root) roots.push(root);
+    else problems.push('Cannot resolve ' + folders[i]);
   }
+  const current = (lost: (project: Project) => void) => {
+    let stable = true;
+    for (const [i, prior] of observed.entries()) {
+      const now = resolveFolder(folders[i]);
+      if (prior?.root !== now?.root || prior?.key !== now?.key) {
+        if (prior) lost(prior);
+        stable = false;
+      }
+      if (prior?.source !== now?.source || prior?.sourceKey !== now?.sourceKey) stable = false;
+    }
+    return stable;
+  };
   const blocked = conflicts(roots.map(p => p.source));
   const projects: Project[] = [];
   for (const [i, p] of roots.entries()) {
@@ -81,7 +103,7 @@ export async function discover(folders: string[]): Promise<{projects: Project[],
       projects.push(p);
     } catch {problems.push('Missing or unsafe mognitio.toml in ' + p.folder);}
   }
-  return {projects, problems};
+  return {projects, problems, current};
 }
 
 export async function listInputs(root: string): Promise<Map<string,string>> {

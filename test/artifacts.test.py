@@ -187,6 +187,53 @@ class ArtifactsTests(unittest.TestCase):
             (future_workspace / "src").symlink_to(self.root, target_is_directory=True)
             target.revalidate([str(self.workspace), str(future_workspace)])
 
+    def test_removed_dangling_folder_is_dropped_before_protection_check(self):
+        independent = self.root / "independent"
+        (independent / "src").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(independent, target_is_directory=True)
+        target = self.target()
+        target.revalidate([str(self.workspace), str(alias)])
+        independent.rename(self.root / "moved")
+        target.protect(str(self.workspace), [], [str(self.workspace)])
+        self.assertEqual(target.folders, [str(self.workspace)])
+        self.publish(target)
+        self.assertTrue(target.path.exists())
+
+    def test_stage_drains_fresh_protection_before_resolving_removed_folder(self):
+        independent = self.root / "independent"
+        (independent / "src").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(independent, target_is_directory=True)
+        target = self.target()
+        stale = [str(self.workspace), str(alias)]
+        target.revalidate(stale)
+        independent.rename(self.root / "moved")
+
+        def refresh():
+            target.protect(str(self.workspace), [], [str(self.workspace)])
+            return True
+
+        target.stage(str(self.generated), stale, refresh)
+        self.assertIsNotNone(target.stage_fd)
+
+    def test_publish_drains_fresh_protection_before_resolving_removed_folder(self):
+        independent = self.root / "independent"
+        (independent / "src").mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(independent, target_is_directory=True)
+        target = self.target()
+        target.stage(str(self.generated), [str(self.workspace), str(alias)])
+        self.assertTrue(target.try_lock())
+        independent.rename(self.root / "moved")
+
+        def refresh():
+            target.protect(str(self.workspace), [], [str(self.workspace)])
+            return True
+
+        self.assertIsNotNone(target.publish(refresh))
+        self.assertTrue(target.path.exists())
+
     def test_staging_rejects_nonexecutable_file(self):
         self.generated.chmod(0o644)
         with self.assertRaises(a.ArtifactsError):

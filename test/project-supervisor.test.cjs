@@ -78,9 +78,9 @@ test('large output is streamed without treating the bounded diagnostic capture a
  const result=await f.supervisor.execute(f.options,{stream(_name,raw){bytes+=raw.length;}});
  assert.equal(result.outputComplete,true);assert.equal(bytes,2*1024*1024);assert.equal(result.exitCode,0);
 });
-function realOutputAdapter(f){
+function realOutputAdapter(f,publication=path.resolve('runtime/artifacts.py')){
  const adapter=path.join(f.directory,'runtime/artifacts.py');
- fs.appendFileSync(adapter,`\nimport runpy\nadapter=runpy.run_path(${JSON.stringify(path.resolve('runtime/artifacts.py'))})\nOutputTarget=adapter['OutputTarget']\nfrom pathlib import Path\nOutputTarget.try_lock.__globals__['_runtime_directory']=lambda: Path(${JSON.stringify(path.join(f.directory,'runtime'))})\n`);
+ fs.appendFileSync(adapter,`\nimport runpy\nadapter=runpy.run_path(${JSON.stringify(publication)})\nOutputTarget=adapter['OutputTarget']\nfrom pathlib import Path\nOutputTarget.try_lock.__globals__['_runtime_directory']=lambda: Path(${JSON.stringify(path.join(f.directory,'runtime'))})\n`);
 }
 test('Build requires publication authorization and returns the committed identity',async t=>{
  const f=await fixture(t,"target=sys.argv[sys.argv.index('-o')+1]\nopen(target,'wb').write(b'#!/bin/sh\\nexit 0\\n')\nos.chmod(target,0o755)");
@@ -266,7 +266,9 @@ async function commandFixture(t,phase){
  ].join('\n');
  const f=await fixture(t,program);
  await f.supervisor.dispose();
- realOutputAdapter(f);
+ const publication=path.join(f.directory,'publication.py');
+ fs.copyFileSync('runtime/artifacts.py',publication);
+ realOutputAdapter(f,publication);
  const staged=path.join(f.directory,'staged');
  // Record staging even if the operation subsequently removes all traces.
  fs.appendFileSync(path.join(f.directory,'runtime/artifacts.py'),`
@@ -276,20 +278,20 @@ def observe(event,args):
   Path(${JSON.stringify(staged)}).touch()
 sys.addaudithook(observe)
 `);
- const script=path.join(f.directory,phase==='build'?'cli':'runtime/supervisor.py');
+ const script=phase==='rename'?publication:path.join(f.directory,phase==='build'?'cli':'runtime/supervisor.py');
  const waitAt={
   validate:'self.validate(data)',build:'os.chmod(target,0o755)',
   autosave:'self.check_inputs(inputs)',launch:'generated = os.path.join(self.toolchain.private_directory',
   stage:'self.target.stage(generated',grant:'self.target.revalidate(self.publication_folders',
-  rename:'self.poll_control(0, lambda _: None)'
+  rename:'if may_rename is not None and not may_rename():'
  }[phase];
  const code=fs.readFileSync(script,'utf8');
- const start=code.indexOf(waitAt,phase==='rename'?code.indexOf('def may_'):0);
+ const start=code.indexOf(waitAt,phase==='rename'?code.indexOf('if self.previous is None:',code.indexOf('def publish(')):0);
  assert(start>=0);
  const indent=code.slice(code.lastIndexOf('\n',start)+1,start);
  const barrier=[
   ...(phase==='validate'?["self.checks = getattr(self, 'checks', 0) + 1"]:[]),
-  'if '+({validate:'self.checks == 2 and ',rename:'self.target.stage_fd is not None and '}[phase]??'')+
+  (phase==='validate'?'if self.checks == 2 and ':'if ')+
     "os.path.exists(os.path.join(self.root, 'pause')):",
   "    os.unlink(os.path.join(self.root, 'pause'))",
   "    open(os.path.join(self.root, 'ready'), 'w').close()",
@@ -298,28 +300,41 @@ sys.addaudithook(observe)
   "        if time.monotonic() > until: raise RuntimeError('Gate timeout')",
   "        time.sleep(.005)",''
  ].join('\n'+indent).replaceAll('self.root',JSON.stringify(f.root));
- fs.writeFileSync(script,code.slice(0,start)+barrier+code.slice(start));
+ // Instrument the last callback in both rename paths, after all prior checks.
+ if(phase==='rename'){
+  assert.equal(indent.length,12);
+  fs.writeFileSync(script,code.replace('import ctypes','import time\nimport ctypes').replaceAll('\n'+indent+waitAt,'\n'+indent+barrier+waitAt));
+ }else fs.writeFileSync(script,code.slice(0,start)+barrier+code.slice(start));
  const active=new Set(),saves=new Set(),messages=[],errors=[],confirmations=[],details=[];
  const disposable=()=>({dispose(){}});
  const uri=file=>({scheme:'file',fsPath:file});
- const watcher={onDidChange:disposable,onDidCreate:disposable,onDidDelete:disposable,dispose(){}};
+ const observers=new Set(),hooks={};
+ const watcher=()=>({
+  onDidChange(fn){observers.add(fn);return {dispose(){observers.delete(fn);}};},
+  onDidCreate(fn){return this.onDidChange(fn);},onDidDelete:disposable,dispose(){}
+ });
+ const notify=name=>{for(const fn of observers)fn(uri(path.join(f.root,name)));};
+ hooks.saved=doc=>{for(const fn of saves)fn(doc);};
  const other=path.join(f.directory,'other'),output=path.join(other,'src','app');
  fs.mkdirSync(path.dirname(output),{recursive:true});
  const workspace={
   isTrusted:true,textDocuments:[],workspaceFolders:[{uri:uri(f.root)}],
   getConfiguration:()=>({inspect:()=>({globalValue:path.join(f.directory,'cli')})}),
-  createFileSystemWatcher:()=>watcher,
+  createFileSystemWatcher:watcher,
   onDidChangeTextDocument(fn){active.add(fn);return {dispose(){active.delete(fn);}};},
   onDidOpenTextDocument:disposable,onDidCloseTextDocument:disposable,onDidSaveTextDocument(fn){saves.add(fn);return {dispose(){saves.delete(fn);}};},
   onDidChangeWorkspaceFolders:disposable
  };
  const window={
   showQuickPick:async items=>items[0],showInputBox:async()=>output,
-  showWarningMessage:async(title,opts,action)=>{confirmations.push(title);details.push(opts?.detail);return action;},
+  showWarningMessage:async(title,opts,action)=>{
+   confirmations.push(title);details.push(opts?.detail);
+   return hooks.prompt?hooks.prompt(title,action):action;
+  },
   showErrorMessage:async text=>{errors.push(text);},
   withProgress:async(_,fn)=>fn({report(){}},{onCancellationRequested:disposable}),
   createTerminal({pty}){return {show(){pty.open({columns:100});}};},
-  registerTerminalLinkProvider:disposable,onDidCloseTerminal:disposable
+  registerTerminalLinkProvider(provider){hooks.provider=provider;return disposable();},onDidCloseTerminal:disposable
  };
  const vscode={workspace,window,env:{uiKind:1},UIKind:{Desktop:1},Uri:{file:uri},RelativePattern:class{},
   ProgressLocation:{Notification:1},EventEmitter:class{fire(text){messages.push(text);}dispose(){}},
@@ -332,7 +347,14 @@ sys.addaudithook(observe)
  const mod=new Module(__filename);
  // The platform parser has separate tests. Keep this fixture independent
  // of the release fields on the machine running the Linux process tests.
- const localFs={...fs,promises:{...fs.promises,readFile:(file,...args)=>file==='/etc/os-release' ?
+ const localFs={...fs,promises:{...fs.promises,async open(file,...args){
+  const handle=await fs.promises.open(file,...args);
+  if(hooks.read && file===path.join(f.root,'mognitio.toml')){
+   const read=handle.readFile.bind(handle);
+   handle.readFile=async(...args)=>{const value=await read(...args);await hooks.read?.(value);return value;};
+  }
+  return handle;
+ },readFile:(file,...args)=>file==='/etc/os-release' ?
   Promise.resolve('ID=ubuntu\nVERSION_ID=26.04\n') : fs.promises.readFile(file,...args)}};
  mod.require=id=>id==='vscode'?vscode:id==='node:fs'?localFs:require(id);
  mod._compile(bundle,__filename);
@@ -341,7 +363,7 @@ sys.addaudithook(observe)
  const edit=(name,text)=>{
   const file=path.join(f.root,name);
   const document={uri:uri(file),isDirty:true,isClosed:false,version:2,getText:()=>text,
-   async save(){fs.writeFileSync(file,text);this.isDirty=false;for(const fn of saves)fn(this);return true;}};
+   async save(){fs.writeFileSync(file,text);this.isDirty=false;hooks.saved(this);return true;}};
   workspace.textDocuments.push(document);
   for(const fn of active)fn({document,contentChanges:[{text}]});
   return document;
@@ -367,10 +389,18 @@ sys.addaudithook(observe)
    fs.writeFileSync(marker('resume'),'');
    await operation;
   }
-  if(expectedError)assert.match(errors.join(''),expectedError);
+  if(expectedError)assert.match(errors.join('')+messages.join(''),expectedError);
   else assert.deepEqual(errors,[]);
  };
- return {f,commands,pause,confirmations,details,messages,edit,output,staged,addFolder,removeFolder};
+ const alias=()=>{
+  const folder=path.join(f.directory,'alias');
+  fs.symlinkSync(f.root,folder);
+  workspace.workspaceFolders[0]={uri:uri(folder)};
+  return folder;
+ };
+ return {f,commands,pause,confirmations,details,messages,edit,output,staged,addFolder,removeFolder,
+  alias,hooks,notify,errors,workspace};
+
 }
 test('an editor change during supervisor launch preparation requires confirmation before the first child',async t=>{
  const h=await commandFixture(t,'launch');
@@ -452,3 +482,184 @@ for(const phase of ['stage','grant','rename']){
   assert.match(h.messages.join(''),/cancelled/);
  });
 }
+
+const manifestName='mognitio.toml';
+const sourceName='src/demo.mgn';
+function retarget(alias,target){
+ fs.unlinkSync(alias);
+ fs.symlinkSync(target,alias);
+}
+async function priorBuild(h){
+ await h.commands.run('build');
+ assert.deepEqual(h.errors,[]);
+ const state=[...h.commands.states.values()][0];
+ state.history.args=['previous'];
+ assert(state.history.previous(h.output));
+ return state;
+}
+for(const phase of ['grant','rename']){
+ test('a pending namespace observation blocks replacement at '+phase,async t=>{
+  const h=await commandFixture(t,phase);
+  const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+  const manifest=path.join(h.f.root,manifestName),text=fs.readFileSync(manifest,'utf8');
+  let release,observed;
+  const seen=new Promise(resolve=>{observed=resolve;});
+  const hold=new Promise(resolve=>{release=resolve;});
+  t.after(release);
+  await h.pause('build',async()=>{
+   h.hooks.read=async bytes=>{
+    if(String(bytes).includes('Other')){observed();await hold;}
+   };
+   fs.writeFileSync(manifest,text.replace('Demo','Other'));h.notify(manifestName);
+   let timer;
+   try {
+    await Promise.race([seen,new Promise((_,reject)=>{
+     timer=setTimeout(()=>reject(Error('missing manifest observation')),1500);
+    })]);
+   }finally{clearTimeout(timer);}
+   fs.writeFileSync(manifest,text);h.notify(manifestName);
+   setTimeout(release,180);
+  });
+  assert.equal(fs.statSync(h.output).ino,original);
+  assert.equal(state.history.retained,false);
+ });
+ test('a removed workspace alias cannot block publication at '+phase,async t=>{
+  const h=await commandFixture(t,phase);
+  const sibling=path.join(h.f.directory,'sibling'),alias=sibling+'-alias';
+  fs.mkdirSync(path.join(sibling,'src'),{recursive:true});fs.symlinkSync(sibling,alias);
+  h.addFolder(alias);
+  await h.pause('build',()=>{h.removeFolder(1);fs.renameSync(sibling,sibling+'-moved');});
+  assert.equal(fs.existsSync(h.output),true,h.messages.join(''));
+ });
+ test('a protected output cancellation explains the reason at '+phase,async t=>{
+  const h=await commandFixture(t,phase);
+  await h.pause('build',h.addFolder);
+  assert(!fs.existsSync(h.output));
+  assert.match(h.messages.join(''),/protected/i);
+ });
+}
+for(const dirty of [false,true])test('an existing alias becomes an overlapping source before '+(dirty?'save':'launch'),async t=>{
+ const h=await commandFixture(t,'validate');
+ const sibling=path.join(h.f.directory,'sibling'),alias=sibling+'-alias';
+ const nested=path.join(h.f.root,'src','nested');
+ for(const folder of [sibling,nested]){
+  fs.mkdirSync(path.join(folder,'src'),{recursive:true});
+  fs.copyFileSync(path.join(h.f.root,manifestName),path.join(folder,manifestName));
+ }
+ fs.symlinkSync(sibling,alias);h.addFolder(alias);
+ if(dirty)h.edit(sourceName,'wrong project');
+ await h.pause('test',()=>retarget(alias,nested),/overlap|workspace changed/i);
+ assert.equal(fs.readFileSync(path.join(h.f.root,sourceName),'utf8'),'source snapshot\n');
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+for(const cause of ['root','entry'])test('supervisor detection clears both histories after restoration of '+cause,async t=>{
+ const h=await commandFixture(t,'validate');
+ const state=await priorBuild(h);
+ const root=h.f.root,old=root+'-old',manifest=path.join(root,manifestName),text=fs.readFileSync(manifest,'utf8');
+ await h.pause('test',()=>{
+  if(cause==='root'){fs.renameSync(root,old);fs.mkdirSync(root);}
+  else fs.writeFileSync(manifest,text.replace('Demo','Other'));
+ },/changed|cancelled/i);
+ if(cause==='root'){fs.renameSync(root,root+'-replacement');fs.renameSync(old,root);}
+ else fs.writeFileSync(manifest,text);
+ assert.equal(state.history.retained,false);
+ assert(!fs.existsSync(path.join(root,'started')));
+});
+for(const change of ['hidden input','new source','after Auto Save'])test('external edit during confirmation requires review for '+change,async t=>{
+ const h=await commandFixture(t,'validate');
+ const name=change==='new source'?'src/new.mgn':sourceName;
+ if(change==='after Auto Save')h.edit(name,'saved by editor');
+ h.hooks.prompt=async(title,action)=>{
+  if(title==='Confirm Test Project'){
+   if(change==='after Auto Save')await h.workspace.textDocuments[0].save();
+   fs.writeFileSync(path.join(h.f.root,name),'external');h.notify(name);
+  }
+  return title.startsWith('Project inputs changed')?undefined:action;
+ };
+ await h.commands.run('test');
+ assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert.equal(fs.readFileSync(path.join(h.f.root,name),'utf8'),'external');
+});
+for(const phase of ['validate','rename'])test('a link detecting a root switch invalidates the active operation at '+phase,async t=>{
+ const h=await commandFixture(t,phase),alias=h.alias();
+ const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+ const inputs=h.f.inputs,stamps=new Map(),terminal={};let text='';
+ for(const name of inputs.keys()){
+  const s=fs.statSync(path.join(h.f.root,name),{bigint:true});
+  stamps.set(name,[s.dev+':'+s.ino,s.size,s.ctimeNs,s.mtimeNs,s.mode,s.nlink].join(':'));
+ }
+ h.commands.links.attach(terminal,h.f.root,'mgn: src/demo.mgn:1:1: type: invalid value [bytes 0,1)\n',inputs,
+  s=>{text+=s;},100,()=>true,alias,{key:state.project.key,stamps});
+ for(let i=0;i<200&&!text;i++)await wait(5);
+ const line=text.split('\r\n').find(s=>s.startsWith('M')&&!s.startsWith('Mognitio'));
+ assert(line,text);
+ const [link]=await h.hooks.provider.provideTerminalLinks({terminal,line});
+ assert(link);
+ await h.pause(phase==='rename'?'build':'test',async()=>{
+  retarget(alias,h.f.directory);
+  await h.hooks.provider.handleTerminalLink(link);
+  retarget(alias,h.f.root);
+ });
+ assert.equal(fs.statSync(h.output).ino,original);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert.equal(state.history.retained,false);
+});
+
+for(const order of ['watcher first','save first','external rewrite']){
+ test('save confirmation distinguishes an editor save from another write, '+order,async t=>{
+  const h=await commandFixture(t,'validate');
+  const doc=h.edit(sourceName,'editor version');
+  h.hooks.prompt=async(title,action)=>{
+   if(title==='Save the selected project inputs?'){
+    if(order==='watcher first'){
+     fs.writeFileSync(doc.uri.fsPath,doc.getText());
+     h.notify(sourceName);
+     doc.isDirty=false;
+     h.hooks.saved(doc);
+    }else{
+     await doc.save();
+     h.notify(sourceName);
+     if(order==='external rewrite'){
+      fs.writeFileSync(doc.uri.fsPath,'external');
+      h.notify(sourceName);
+     }
+    }
+    doc.save=()=>assert.fail('the editor has already saved this document');
+   }
+   return title.startsWith('Project inputs changed')?undefined:action;
+  };
+  await h.commands.run('test');
+  const review=h.confirmations.filter(m=>m.startsWith('Project inputs changed'));
+  assert.equal(review.length,order==='external rewrite'?1:0);
+  const log=path.join(h.f.root,'started');
+  if(order==='external rewrite')assert(!fs.existsSync(log));
+  else assert.equal(fs.readFileSync(log,'utf8'),'editor version');
+ });
+}
+test('a delayed unchanged manifest notification permits the approved replacement',async t=>{
+ const h=await commandFixture(t,'rename');
+ const state=await priorBuild(h),original=fs.statSync(h.output).ino;
+ let read=false,released=false;
+ await h.pause('build',async()=>{
+  h.hooks.read=async()=>{
+   read=true;
+   await wait(100);
+   released=true;
+  };
+  h.notify(manifestName);
+ });
+ assert(read&&released);
+ assert.notEqual(fs.statSync(h.output).ino,original);
+ assert.deepEqual(state.history.args,['previous']);
+});
+test('an existing source alias is checked at the actual launch checkpoint',async t=>{
+ const h=await commandFixture(t,'launch');
+ const sibling=path.join(h.f.directory,'sibling');
+ fs.mkdirSync(path.join(sibling,'src'),{recursive:true});h.addFolder(sibling);
+ await h.pause('test',()=>{
+  fs.renameSync(path.join(sibling,'src'),path.join(sibling,'old'));
+  fs.symlinkSync(path.join(h.f.root,'src'),path.join(sibling,'src'));
+ },/overlap/);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
