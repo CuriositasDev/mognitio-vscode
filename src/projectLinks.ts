@@ -23,6 +23,7 @@ const editorText = (bytes: Buffer) => new TextDecoder('utf-8', {fatal: true}).de
 /** Result terminals alone own links; neither raw output nor restored history does. */
 export class ProjectLinks implements vscode.Disposable {
   private results = new Map<vscode.Terminal, Result>();
+  private readonly inFlight = new Set<(observer: ProjectState) => void>();
   private subscriptions: vscode.Disposable[] = [];
   private disposed = false;
   constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string, failure?: string) => void,
@@ -106,10 +107,28 @@ export class ProjectLinks implements vscode.Disposable {
       manifestUnavailable:() => this.manifestUnavailable(state)};
   }
 
+  // A diagnostic check can start while no command owns this project.
+  // Share just the unfinished reads with a new selection, even without history.
+  reviewStarted(observer: ProjectState): void {
+    for (const subscribe of this.inFlight) subscribe(observer);
+  }
+
+  private share<T>(state: Result, pending: Promise<T>, observe: (observer: ProjectState) => void): Promise<T> {
+    const {workspaceRoot,rootIdentity} = state;
+    const subscribe = (observer: ProjectState) => {
+      if (observer.project.folder === workspaceRoot && observer.project.key === rootIdentity) observe(observer);
+    };
+    const current = this.observer(state);
+    if (current) observe(current);
+    this.inFlight.add(subscribe);
+    const done = () => this.inFlight.delete(subscribe);
+    void pending.then(done,done);
+    return pending;
+  }
+
   private readInput(state: Result, root: string, name: string): Promise<Input> {
     const read = this.loadInput(state,root,name);
-    this.observer(state)?.observeRead(name,read);
-    return read;
+    return name === manifest ? read : this.share(state,read,project => project.observeRead(name,read));
   }
 
   private async loadInput(state: Result, root: string, name: string): Promise<Input> {
@@ -203,8 +222,7 @@ export class ProjectLinks implements vscode.Disposable {
       const root = state.root;
       if (!await this.checkProject(state)) return false;
       const listing = listInputs(root,this.tracking(state));
-      this.observer(state)?.observeSources(listing);
-      const names = await listing;
+      const names = await this.share(state,listing,project => project.observeSources(listing));
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
         throw Error('Changed source set');
       }
