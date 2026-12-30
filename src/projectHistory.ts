@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {documents, InputReview, watchInputs} from './projectInputs';
-import {constants, promises as fs} from 'node:fs';
+import {constants, lstatSync, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {currentInput, editorStamp, entryOf, inputStamp, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
+import {currentInput, editorStamp, entryOf, inputStamp, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
   Project, relativeInput, sameRoot} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
@@ -76,8 +76,8 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   readonly history = new Candidates();
   readonly subscriptions: vscode.Disposable[] = [];
   private timeline = Promise.resolve();
-  private pending = 0;
-  get observing(): boolean {return this.pending > 0;}
+  private pending = new Set<Promise<void>>();
+  get observing(): boolean {return this.pending.size > 0;}
   revision = 0;
   review?: InputReview;
   disposed = false;
@@ -137,8 +137,9 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
         const prefix = name && name + path.sep;
         this.review?.directoryChanged(prefix);
         for (const input of this.executing?.stamps.keys() ?? []) {
-          if (input.startsWith(prefix)) {diskInput(input); break;}
+          if (input.startsWith(prefix)) {diskInput(input); return;}
         }
+        if (kind === 'create' && name) this.created(name,file);
         return;
       }
       if (name === manifest && kind === 'delete') {
@@ -151,6 +152,28 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       if (name === manifest) this.disk();
       diskInput(name,value);
     }));
+  }
+
+  // A folder can arrive in a single event, without any child notifications.
+  // Hold the current review or publication while inspecting only that subtree.
+  private created(name: string, file: string): void {
+    const {review,executing} = this;
+    if (!review && !executing) return;
+    try {if (!lstatSync(file).isDirectory()) return;} catch { /* Verify or invalidate below. */ }
+    const scan = inspectInputs(this.project.root,this,name).then(({stamps}) => {
+      for (const input of stamps.keys()) review?.record(input,undefined,false);
+      return stamps.size > 0;
+    }, () => {
+      review?.record(name + path.sep);
+      return true;
+    }).then(changed => {
+      if (changed && executing && executing === this.executing) {
+        executing.changed = true;
+        executing.diskChanged?.();
+      }
+    });
+    review?.waitFor(scan);
+    this.track(scan);
   }
 
   beginReview() {
@@ -180,10 +203,16 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     this.executing?.manifestChanged?.(undefined);
   }
 
+  private track(observation: Promise<void>): void {
+    this.pending.add(observation);
+    if (this.pending.size === 1) this.executing?.observing?.(true);
+    void observation.then(() => {
+      this.pending.delete(observation);
+      if (!this.observing && !this.disposed) this.executing?.observing?.(false);
+    });
+  }
+
   private enqueue(observation: string | Promise<string | undefined>, draft?: string): void {
-    // Hold outstanding grants from receipt until every earlier observation
-    // has been interpreted, including an entry change followed by a reversal.
-    if (++this.pending === 1) this.executing?.observing?.(true);
     this.timeline = this.timeline.then(async () => {
       const generation = this.history.generation;
       try {
@@ -198,9 +227,9 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     }).then(() => {
       if (this.disposed) return;
       this.executing?.manifestChanged?.(this.history.entry);
-      if (--this.pending === 0) this.executing?.observing?.(false);
       if (!this.history.retained) this.onIdle?.(this);
     });
+    this.track(this.timeline);
   }
   private disk(): void {
     // Start the read at notification time and apply observations in arrival order.
@@ -233,9 +262,8 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     await this.settled();
     if (!this.directory || keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
   }
-  private async settled(): Promise<void> {
-    let pending;
-    do {pending = this.timeline; await pending;} while (pending !== this.timeline);
+  async settled(): Promise<void> {
+    while (this.observing) await Promise.all(this.pending);
   }
   dispose(): void {
     if (this.disposed) return;

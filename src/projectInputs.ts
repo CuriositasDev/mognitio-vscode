@@ -7,6 +7,16 @@ export type DiskEvent = 'change' | 'create' | 'delete';
 type Listener = (name: string, kind: DiskEvent, file: string) => void;
 const watches = new Map<string,{listeners: Set<Listener>; subscriptions: vscode.Disposable[]}>();
 
+// Workspace protection can receive a change that the relative watcher misses.
+export function notifyInputs(uri: vscode.Uri, kind: DiskEvent, bases: Iterable<string> = watches.keys()): void {
+  if (uri.scheme !== 'file') return;
+  for (const base of bases) {
+    const name = path.relative(base,uri.fsPath);
+    if (name && name !== manifest && name !== 'src' && !name.startsWith('src/')) continue;
+    for (const listener of watches.get(base)?.listeners ?? []) listener(name,kind,uri.fsPath);
+  }
+}
+
 // Keep one watcher per path across commands and result terminals. Either
 // the real root or its workspace alias can be the only one notified.
 function subscribe(base: string, receive: Listener): vscode.Disposable {
@@ -15,12 +25,7 @@ function subscribe(base: string, receive: Listener): vscode.Disposable {
     const listeners = new Set<Listener>();
     const pattern = new vscode.RelativePattern(vscode.Uri.file(base),'{mognitio.toml,src,src/**/*}');
     const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    const event = (kind: DiskEvent) => (uri: vscode.Uri) => {
-      if (uri.scheme !== 'file') return;
-      const name = path.relative(base,uri.fsPath);
-      if (name && name !== manifest && name !== 'src' && !name.startsWith('src/')) return;
-      for (const listener of listeners) listener(name,kind,uri.fsPath);
-    };
+    const event = (kind: DiskEvent) => (uri: vscode.Uri) => notifyInputs(uri,kind,[base]);
     const subscriptions = [watcher, watcher.onDidChange(event('change')),
       watcher.onDidCreate(event('create')), watcher.onDidDelete(event('delete'))];
     shared = {listeners,subscriptions};
@@ -72,7 +77,8 @@ export class InputReview {
   private stamps?: Map<string,string>;
   private initialStamps = new Map<string,string | undefined>();
   private initialScans: InputsChanged[] = [];
-  private pending = new Set<Promise<string | undefined>>();
+  private initialDirectories = new Set<string>();
+  private pending = new Set<Promise<unknown>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
 
@@ -145,10 +151,7 @@ export class InputReview {
   }
 
   interrupted(scan: InputsChanged): void {
-    if (!this.stamps && scan.partial) {
-      this.additions(scan.partial);
-      this.initialScans.push(scan);
-    }
+    if (!this.stamps && scan.partial) this.additions(scan.partial);
     for (const [name,value] of scan.partial ?? []) {
       if (this.stamps) this.record(name,value);
       else if (!this.initialStamps.has(name)) this.initialStamps.set(name,value);
@@ -158,11 +161,14 @@ export class InputReview {
       if (this.stamps && name.endsWith(path.sep)) this.directoryChanged(name);
       else this.record(name);
     }
+    // Interpret deletions against earlier listings, never their own failed stat.
+    if (!this.stamps && scan.partial) this.initialScans.push(scan);
     for (const name of this.stamps?.keys() ?? []) if (scan.absent(name)) this.record(name);
   }
 
   directoryChanged(prefix: string): void {
-    for (const name of this.stamps?.keys() ?? []) if (name.startsWith(prefix)) this.record(name);
+    if (!this.stamps) {this.initialDirectories.add(prefix); return;}
+    for (const name of this.stamps.keys()) if (name.startsWith(prefix)) this.record(name);
   }
 
   observe(name: string, file: string, event: DiskEvent = 'change'): string | undefined {
@@ -182,6 +188,7 @@ export class InputReview {
     // baseline exists, the first event establishes prior membership.
     if (this.stamps) existed = this.stamps.has(name);
     else if (this.initialStamps.has(name)) existed = this.initialStamps.get(name) !== undefined;
+    else if (this.initialScans.some(scan => scan.absent(name))) existed = false;
     this.changes.set(name,{existed,stamp:value});
   }
   saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {
@@ -201,9 +208,13 @@ export class InputReview {
       this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
       return value;
     });
+    this.waitFor(operation);
+    return operation;
+  }
+
+  waitFor(operation: Promise<unknown>): void {
     this.pending.add(operation);
     void operation.then(() => this.pending.delete(operation), () => this.pending.delete(operation));
-    return operation;
   }
   async account(name: string, file: string, text: string): Promise<string | undefined> {
     await this.settled();
@@ -226,6 +237,10 @@ export class InputReview {
     // Allow a verified editor save of an existing input across the scan.
     if (!this.stamps) {
       this.additions(current);
+      for (const prefix of this.initialDirectories) {
+        for (const name of current.keys()) if (name.startsWith(prefix)) this.record(name);
+      }
+      this.initialDirectories.clear();
       this.initialScans.length = 0;
       for (const [name,before] of this.initialStamps) {
         const after = this.proofs.get(name)?.value;

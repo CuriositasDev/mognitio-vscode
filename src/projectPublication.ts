@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import {contains} from './policy';
 import {keyOf, manifest, type ProtectedFolder} from './projectContext';
 import type {ProjectState} from './projectHistory';
+import {notifyInputs, type DiskEvent} from './projectInputs';
 import type {Destination} from './projectPrompts';
 import type {ExecutionResult, ProjectSupervisor} from './projectSupervisor';
 
@@ -23,12 +24,15 @@ export class BuildPublication implements vscode.Disposable {
   constructor(private readonly folder: string, private readonly output: Destination,
               private readonly supervisor: ProjectSupervisor, private readonly stop: (reason:string)=>void) {
     // Include unselected projects and non-language files in their source trees.
-    const watcher = vscode.workspace.createFileSystemWatcher('**/{mognitio.toml,src/**}',false,false,true);
-    this.subscriptions = [watcher,watcher.onDidChange(this.changed),watcher.onDidCreate(this.changed)];
+    const watcher = vscode.workspace.createFileSystemWatcher('**/{mognitio.toml,src/**}');
+    this.subscriptions = [watcher,watcher.onDidChange(this.changed('change')),
+      watcher.onDidCreate(this.changed('create')),watcher.onDidDelete(this.changed('delete'))];
   }
 
-  private changed = (uri: vscode.Uri) => {
+  private changed = (kind: DiskEvent) => (uri: vscode.Uri) => {
     if (uri.scheme !== 'file' || !this.protectedPaths.some(area => contains(area,uri.fsPath))) return;
+    notifyInputs(uri,kind);
+    if (kind === 'delete') return;
     try {
       const info = lstatSync(uri.fsPath,{bigint:true,throwIfNoEntry:false});
       if (info) this.input(keyOf(info));

@@ -24,6 +24,9 @@ from artifacts import Toolchain, OutputTarget
 MAX_FRAME = 32 * 1024 * 1024
 CAPTURE = 1024 * 1024
 MAX_INPUT_SCANS = 4
+INOTIFY_EVENT = struct.Struct('iIII')
+IN_MOVED_TO, IN_CREATE, IN_DELETE_SELF, IN_MOVE_SELF = 0x80, 0x100, 0x400, 0x800
+IN_ONLYDIR, IN_DONT_FOLLOW, IN_ISDIR = 0x01000000, 0x02000000, 0x40000000
 
 
 def source_parents(name):
@@ -119,7 +122,7 @@ class Supervisor:
         self.shutdown_acknowledged = False
         self.toolchain = None
         self.target = None
-        self.source_moves = None
+        self.source_events = None
         self.active = None
         self.records_started = False
         self.cleanup_confirmed = True
@@ -329,6 +332,10 @@ class Supervisor:
                     result = self.execute(data)
                 except OperationCancelled:
                     result = {'status': 'cancelled', 'error': self.cancel_reason, 'outputComplete': True}
+                finally:
+                    if self.source_events:
+                        self.source_events.close()
+                        self.source_events = None
                 # A rejected launch consumed no process or publication rights.
                 self.finished = self.executed = result['status'] != 'retry'
                 self.response(seq, result)
@@ -591,7 +598,7 @@ class Supervisor:
                         pass
                     pipe.close()
 
-    def collect_sources(self, actual, unvisited):
+    def collect_sources(self, actual, unvisited, visited):
         source = os.path.join(self.root, 'src')
         try:
             directory = os.lstat(source)
@@ -606,12 +613,14 @@ class Supervisor:
         for parent, directories, files in os.walk(source, onerror=walk_error, followlinks=False):
             if any(os.path.islink(os.path.join(parent, name)) for name in directories + files):
                 raise ValueError('Source links are not supported.')
+            if visited is not None:
+                visited.append(parent)
             relative = os.path.relpath(parent, self.root)
             unvisited.discard(relative)
             unvisited.update(os.path.join(relative, name) for name in directories)
             actual.update(os.path.join(relative, name) for name in files if name.endswith('.mgn'))
 
-    def check_inputs(self, inputs, baseline=None):
+    def check_inputs(self, inputs, baseline=None, *, monitor=False):
         expected = set(inputs)
         changed = set()
         for _ in range(MAX_INPUT_SCANS):
@@ -619,8 +628,9 @@ class Supervisor:
             self.check_entry(self.expected_entry)
             actual = {'mognitio.toml'}
             unvisited = set()
+            visited = [] if monitor else None
             try:
-                self.collect_sources(actual, unvisited)
+                self.collect_sources(actual, unvisited, visited)
                 break
             except FileNotFoundError as error:
                 if not error.filename:
@@ -634,6 +644,15 @@ class Supervisor:
         changed.update(expected ^ actual)
         if changed:
             raise InputsChanged('The project input set changed.', sorted(changed))
+
+        # Reuse the successful walk, including empty directories. Finish
+        # registration before reading the files and asking the host to launch.
+        if monitor:
+            try:
+                self.watch_sources(visited)
+            except OSError as error:
+                self.cancel_reason = str(error)
+                raise OperationCancelled(self.cancel_reason) from error
 
         def stamp(item):
             return (item.st_dev, item.st_ino, item.st_mode, item.st_nlink,
@@ -673,19 +692,41 @@ class Supervisor:
         self.poll_control(0, lambda _: None)
         return self.approved and not self.cancelled
 
-    def watch_source_moves(self, inputs):
-        # Moving an entire subtree away and back leaves file stamps intact.
-        # VS Code can batch both events until after publication. One Linux
-        # queue covers only the input directories themselves, not child writes.
+    def watch_sources(self, directories):
+        # VS Code may batch an entire move in and out until after publication.
+        # One queue tracks directory identity and newly arriving inputs.
         fd = self.libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
         if fd < 0:
             raise OSError(ctypes.get_errno(), 'Cannot monitor source directories.')
-        self.source_moves = os.fdopen(fd, 'rb', buffering=0)
-        mask = 0x400 | 0x800 | 0x01000000 | 0x02000000  # DELETE_SELF, MOVE_SELF, ONLYDIR, DONT_FOLLOW
-        for directory in {parent for name in inputs for parent in source_parents(name)}:
-            path = os.path.join(self.root, directory)
-            if self.libc.inotify_add_watch(fd, os.fsencode(path), mask) < 0:
+        self.source_events = os.fdopen(fd, 'rb', buffering=0)
+        self.watch_paths = {}
+        mask = IN_MOVED_TO | IN_CREATE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW
+        for path in directories:
+            wd = self.libc.inotify_add_watch(fd, os.fsencode(path), mask)
+            if wd < 0:
                 raise OSError(ctypes.get_errno(), 'Cannot monitor source directory.', path)
+            self.watch_paths[wd] = os.path.relpath(path, self.root)
+
+    def source_changes(self):
+        changed = set()
+        while self.source_events and (events := self.source_events.read(65536)):
+            offset = 0
+            while offset < len(events):
+                wd, mask, _, size = INOTIFY_EVENT.unpack_from(events, offset)
+                offset += INOTIFY_EVENT.size
+                name = events[offset:offset + size].rstrip(b'\0')
+                offset += size
+                # Unnamed events include self moves and queue overflow. A
+                # moved-in directory may already contain an entire program.
+                parent = self.watch_paths.get(wd, 'src')
+                if not name:
+                    changed.add(parent + os.sep)
+                elif mask & IN_ISDIR:
+                    if mask & IN_MOVED_TO:
+                        changed.add(os.path.join(parent, os.fsdecode(name), ''))
+                elif name.endswith(b'.mgn'):
+                    changed.add(os.path.join(parent, os.fsdecode(name)))
+        return sorted(changed)
 
     def may_write(self):
         # Check for revocation after the filesystem checks, just before
@@ -706,8 +747,8 @@ class Supervisor:
                         continue
                 self.cancelled = True
                 self.cancel_reason = self.cancel_reason or 'The protected area changed or could not be verified: ' + str(error)
-        if not self.cancelled and self.source_moves.read(4096):
-            raise InputsChanged('A source directory moved.', [])
+        if not self.cancelled and self.source_changes():
+            raise InputsChanged('Source tree changed.', [])
         return not self.cancelled
 
     def execute(self, data):
@@ -737,7 +778,7 @@ class Supervisor:
         # Lost project identity, unsafe paths and I/O errors stay failures.
         changed_paths = []
         try:
-            launch_stamps = self.check_inputs(inputs)
+            launch_stamps = self.check_inputs(inputs, monitor=command == 'build')
         except InputScanLimit as error:
             return {'status': 'cancelled', 'error': str(error), 'outputComplete': True}
         except InputsChanged as change:
@@ -752,16 +793,12 @@ class Supervisor:
             argv += ['-o', generated]
         # A launch needs agreement from both observers. Service the control
         # pipe even on mismatch so a pending cancellation takes precedence.
+        changed_paths.extend(self.source_changes())
         approved = self.checkpoint('launch')
         self.check_cancelled()
         if not approved or changed_paths:
             return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,
                     'changedPaths': changed_paths}
-        if command == 'build':
-            try:
-                self.watch_source_moves(inputs)
-            except OSError as error:
-                return {'status': 'cancelled', 'error': str(error), 'outputComplete': True}
         outcome = self.run_child(argv, self.root, command)
         rc = outcome['exitCode']
         result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}
@@ -788,7 +825,9 @@ class Supervisor:
         eligible = eligible and bool(re.search(r'^mgn: .+:[0-9]+:[0-9]+:', text, re.M))
         if eligible:
             try:
-                self.check_inputs(inputs)
+                self.check_inputs(inputs, baseline=launch_stamps)
+                if self.source_changes():
+                    return result
                 if command == 'run':
                     duplicate = tempfile.mkdtemp(prefix='verify-', dir=self.toolchain.private_directory)
                     try:
@@ -856,8 +895,6 @@ class Supervisor:
         return result
 
     def close(self):
-        if self.source_moves:
-            self.source_moves.close()
         if self.target:
             self.target.close()
         if self.toolchain:
