@@ -173,3 +173,214 @@ test('an abnormal successful compiler leaving descendants cannot request publica
  assert.match(result.error,/descendants/);
  assert(!result.artifact);
 });
+test('a cancel frame in the same read as execute wins before launch',async t=>{
+ const f=await fixture(t,"time.sleep(1)");
+ // Batch the two complete wire frames into a single pipe write.
+ const input=f.supervisor.child.stdin,write=input.write.bind(input);
+ let first;
+ input.write=(bytes,cb)=>{
+  if(!first){first=bytes;return true;}
+  input.write=write;
+  return write(Buffer.concat([first,bytes]),cb);
+ };
+ let started=false;
+ const run=f.supervisor.execute(f.options,{started(){started=true;}});
+ const cancel=f.supervisor.cancel();
+ const [result]=await Promise.all([run,cancel]);
+ assert.equal(result.status,'cancelled');
+ assert(!started);
+});
+test('the host can reject a prepared launch, refresh the snapshot and retry exactly once',async t=>{
+ const f=await fixture(t,"print(open('src/demo.mgn').read())");
+ const events=[];
+ const result=await f.supervisor.execute(f.options,{
+  beforeLaunch(){events.push('check');return false;},started(){events.push('start');}
+ });
+ assert.deepEqual(events,['check']);
+ assert.equal(result.status,'retry');
+ const source='reconfirmed';
+ fs.writeFileSync(path.join(f.root,'src/demo.mgn'),source);
+ f.inputs.set('src/demo.mgn',Buffer.from(source));
+ let output='';
+ const retried=await f.supervisor.execute(f.options,{
+  beforeLaunch(){events.push('check');return true;},started(){events.push('start');},
+  stream(name,raw){output+=raw.toString();}
+ });
+ assert.equal(retried.exitCode,0);
+ assert.deepEqual(events,['check','check','start']);
+ assert.equal(output.trim(),source);
+});
+async function buildFixture(t,id,modify=source=>source){
+ const f=await fixture(t,"target=sys.argv[sys.argv.index('-o')+1]\nopen(target,'wb').write(b'#!/bin/sh\\nexit 0\\n')\nos.chmod(target,0o755)");
+ await f.supervisor.dispose();realOutputAdapter(f);
+ const source=path.join(f.directory,'runtime/supervisor.py');
+ fs.writeFileSync(source,modify(fs.readFileSync(source,'utf8')));
+ const sup=new ProjectSupervisor(f.directory,f.root,'build_'+id+'_'+(++number));
+ f.supervisors.push(sup);
+ await sup.inspectCli(path.join(f.directory,'cli'),[f.root]);
+ const output=path.join(f.directory,'application');
+ return {f,sup,output,options:{...f.options,command:'build',output:{path:output}}};
+}
+test('the final host check can revoke an earlier publication grant',async t=>{
+ const {f,sup,output,options}=await buildFixture(t,'revoke');
+ const sequence=[];
+ const result=await sup.execute(options,{
+  beforePublication:async()=>{sequence.push('grant');return [f.root];},
+  beforeCommit(){sequence.push('recheck');return false;}
+ });
+ assert.equal(fs.existsSync(output),false);
+ assert.equal(result.status,'cancelled');
+ assert.deepEqual(sequence,['grant','recheck']);
+});
+for(const delivered of [true,false])test('transport loss after rename with publication notification '+delivered,async t=>{
+ const {sup,output,options}=await buildFixture(t,'loss',source=>{
+  const marker="self.send({'type': 'published', 'artifact': result['artifact']})";
+  assert(source.includes(marker));
+  // Withhold the final response. Either flush the event or exit before it.
+  const indent=source.match(/^ +(?=self.send\(\{'type': 'published')/m)[0];
+  return source.replace(marker,delivered ? marker+'\n'+indent+'while self.outgoing: self.poll_control(0.01, lambda _: None)\n'+indent+'os._exit(3)' : 'os._exit(3)');
+ });
+ const result=await sup.execute(options,{beforePublication:async()=>true});
+ assert(fs.existsSync(output));
+ assert.match(result.error,/cleanup/i);
+ assert.equal(result.status,delivered?'finished':'pending');
+ assert.equal(result.artifact?.path,delivered?output:undefined);
+ assert(result.cleanupPending);
+ if(!delivered){
+  assert(result.error.includes(output));
+  assert.match(result.error,/unknown.*inspect/i);
+ }
+});
+
+// Exercise the real host, supervisor and filesystem together. Pause on the
+// supervisor side so the editor can change after a request has crossed IPC.
+async function commandFixture(t,phase){
+ const program=[
+  "if sys.argv[1]=='build':",
+  " target=sys.argv[sys.argv.index('-o')+1]",
+  " open(target,'wb').write(b'#!/bin/sh\\nexit 0\\n')",
+  " os.chmod(target,0o755)",
+  "else:",
+  " with open('started','a') as log: log.write(open('src/demo.mgn').read())"
+ ].join('\n');
+ const f=await fixture(t,program);
+ await f.supervisor.dispose();
+ realOutputAdapter(f);
+ const script=path.join(f.directory,'runtime/supervisor.py');
+ const waitAt=phase==='autosave'?'self.check_inputs(inputs)':phase==='launch'?"generated = os.path.join(self.toolchain.private_directory":
+   phase==='rename'?'self.poll_control(0, lambda _: None)\n        return not self.cancelled':
+   'self.target.revalidate(self.publication_folders';
+ const code=fs.readFileSync(script,'utf8');
+ const start=code.indexOf(waitAt);
+ assert(start>=0);
+ const indent=code.slice(code.lastIndexOf('\n',start)+1,start);
+ const barrier=[
+  "if os.path.exists(os.path.join(self.root, 'pause')):",
+  "    os.unlink(os.path.join(self.root, 'pause'))",
+  "    open(os.path.join(self.root, 'ready'), 'w').close()",
+  "    until = time.monotonic() + 6",
+  "    while not os.path.exists(os.path.join(self.root, 'resume')):",
+  "        if time.monotonic() > until: raise RuntimeError('Gate timeout')",
+  "        time.sleep(.005)",''
+ ].join('\n'+indent);
+ fs.writeFileSync(script,code.slice(0,start)+barrier+code.slice(start));
+ const active=new Set(),messages=[],errors=[],confirmations=[];
+ const disposable=()=>({dispose(){}});
+ const uri=file=>({scheme:'file',fsPath:file});
+ const watcher={onDidChange:disposable,onDidCreate:disposable,onDidDelete:disposable,dispose(){}};
+ const other=path.join(f.directory,'other'),output=path.join(other,'src','app');
+ fs.mkdirSync(path.dirname(output),{recursive:true});
+ const workspace={
+  isTrusted:true,textDocuments:[],workspaceFolders:[{uri:uri(f.root)}],
+  getConfiguration:()=>({inspect:()=>({globalValue:path.join(f.directory,'cli')})}),
+  createFileSystemWatcher:()=>watcher,
+  onDidChangeTextDocument(fn){active.add(fn);return {dispose(){active.delete(fn);}};},
+  onDidOpenTextDocument:disposable,onDidCloseTextDocument:disposable,onDidSaveTextDocument:disposable,
+  onDidChangeWorkspaceFolders:disposable
+ };
+ const window={
+  showQuickPick:async items=>items[0],showInputBox:async()=>output,
+  showWarningMessage:async(title,opts,action)=>{confirmations.push(title);return action;},
+  showErrorMessage:async text=>{errors.push(text);},
+  withProgress:async(_,fn)=>fn({report(){}},{onCancellationRequested:disposable}),
+  createTerminal({pty}){return {show(){pty.open({columns:100});}};},
+  registerTerminalLinkProvider:disposable,onDidCloseTerminal:disposable
+ };
+ const vscode={workspace,window,env:{uiKind:1},UIKind:{Desktop:1},Uri:{file:uri},RelativePattern:class{},
+  ProgressLocation:{Notification:1},EventEmitter:class{fire(text){messages.push(text);}dispose(){}},
+  CancellationTokenSource:class{
+   token={isCancellationRequested:false,onCancellationRequested:disposable};
+   cancel(){this.token.isCancellationRequested=true;}
+   dispose(){}
+  }};
+ const bundle=buildSync({entryPoints:['src/projectCommands.ts'],bundle:true,platform:'node',format:'cjs',external:['vscode'],write:false}).outputFiles[0].text;
+ const mod=new Module(__filename);
+ // The platform parser has separate tests. Keep this fixture independent
+ // of the release fields on the machine running the Linux process tests.
+ const localFs={...fs,promises:{...fs.promises,readFile:(file,...args)=>file==='/etc/os-release' ?
+  Promise.resolve('ID=ubuntu\nVERSION_ID=26.04\n') : fs.promises.readFile(file,...args)}};
+ mod.require=id=>id==='vscode'?vscode:id==='node:fs'?localFs:require(id);
+ mod._compile(bundle,__filename);
+ const commands=new mod.exports.ProjectCommands(f.directory,()=>undefined);
+ t.after(()=>commands.shutdown());
+ const edit=(name,text)=>{
+  const file=path.join(f.root,name);
+  const document={uri:uri(file),isDirty:true,isClosed:false,version:2,getText:()=>text,
+   async save(){fs.writeFileSync(file,text);this.isDirty=false;return true;}};
+  workspace.textDocuments.push(document);
+  for(const fn of active)fn({document,contentChanges:[{text}]});
+  return document;
+ };
+ const addFolder=()=>{
+  const folder={uri:uri(other)};
+  workspace.workspaceFolders.push(folder);
+  commands.foldersChanged({added:[folder],removed:[]});
+ };
+ const pause=async(op,change)=>{
+  const marker=name=>path.join(f.root,name);
+  fs.writeFileSync(marker('pause'),'');
+  const operation=commands.run(op);
+  try{
+   for(let i=0;i<500 && !fs.existsSync(marker('ready'));i++)await wait(10);
+   assert(fs.existsSync(marker('ready')),JSON.stringify({errors,messages}));
+   await change();
+  }finally{
+   fs.writeFileSync(marker('resume'),'');
+   await operation;
+  }
+  assert.deepEqual(errors,[]);
+ };
+ return {f,commands,pause,confirmations,messages,edit,output,addFolder};
+}
+test('an editor change during supervisor launch preparation requires confirmation before the first child',async t=>{
+ const h=await commandFixture(t,'launch');
+ await h.pause('test',()=>h.edit('src/demo.mgn','edited after preparation\n'));
+ assert.equal(fs.readFileSync(path.join(h.f.root,'started'),'utf8'),'edited after preparation\n');
+ assert.equal(h.confirmations.filter(m=>m.includes('Project inputs changed')).length,1);
+});
+test('an auto-saved edit during validation still requires a fresh approval, without a second save',async t=>{
+ const h=await commandFixture(t,'autosave');
+ await h.pause('test',async()=>{
+  const doc=h.edit('src/demo.mgn','already saved\n');
+  await doc.save();
+  doc.save=()=>assert.fail('Auto Save already completed');
+ });
+ assert.equal(fs.readFileSync(path.join(h.f.root,'started'),'utf8'),'already saved\n');
+ assert.equal(h.confirmations.filter(m=>m.includes('Project inputs changed')).length,1);
+});
+for(const phase of ['grant','rename']){
+ test('adding a protected folder revokes permission at '+phase,async t=>{
+  const h=await commandFixture(t,phase);
+  await h.pause('build',h.addFolder);
+  assert.equal(fs.existsSync(h.output),false);
+  assert.match(h.messages.join(''),/cancelled/);
+ });
+ test('an unsaved entry change revokes replacement at '+phase,async t=>{
+  const h=await commandFixture(t,phase);
+  await h.commands.run('build');
+  const original=fs.statSync(h.output).ino;
+  await h.pause('build',()=>h.edit('mognitio.toml','[project]\nname="other"\nroot_namespace="Demo"\n'));
+  assert.equal(fs.statSync(h.output).ino,original);
+  assert.match(h.messages.join(''),/cancelled/);
+ });
+}

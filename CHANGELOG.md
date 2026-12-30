@@ -6,6 +6,8 @@
 - Review unsaved inputs, pass literal arguments, stop a running operation and confirm output replacement.
 - Navigate from verified compiler locations and messages in the result terminal to the exact source range.
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
+- Recheck save destinations, startup approvals and compiler links against project identity. Stop a pending build publication when the entry or protected folders change.
+- Keep cancellation responsive during CLI selection and startup. Distinguish confirmed publication from an unknown build result if the supervisor disconnects.
 
 ## 0.2.2
 

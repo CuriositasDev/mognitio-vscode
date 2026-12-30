@@ -73,7 +73,10 @@ export class ProjectState implements vscode.Disposable {
   private timeline = Promise.resolve();
   revision = 0;
   disposed = false;
-  executing?: {stamps: Map<string,string>, changed: boolean};
+  executing?: {
+    stamps: Map<string,string>, changed: boolean,
+    manifestChanged?: (entry: Entry | undefined) => void
+  };
 
   constructor(readonly project: Project, private directory: FileHandle,
               private onIdle?: (state: ProjectState) => void) {
@@ -89,6 +92,7 @@ export class ProjectState implements vscode.Disposable {
         if (doc.isClosed) this.disk();
         else {
           const text = doc.getText();
+          if (edited) this.executing?.manifestChanged?.(entryOf(text));
           this.enqueue(() => text);
         }
       }
@@ -105,7 +109,10 @@ export class ProjectState implements vscode.Disposable {
       const name = relativeInput(project, uri.fsPath);
       if (!name) return;
       if (name === manifest) {
-        if (removed) this.history.forget();
+        if (removed) {
+          this.history.forget();
+          this.executing?.manifestChanged?.(undefined);
+        }
         this.disk();
       }
       const active = this.executing;
@@ -124,7 +131,9 @@ export class ProjectState implements vscode.Disposable {
       const text = await read();
       if (!this.disposed) this.history.observe(text);
     }).catch(() => this.history.forget()).then(() => {
-      if (!this.disposed && !this.history.retained) this.onIdle?.(this);
+      if (this.disposed) return;
+      this.executing?.manifestChanged?.(this.history.entry);
+      if (!this.history.retained) this.onIdle?.(this);
     });
   }
   private disk(): void {
@@ -144,7 +153,10 @@ export class ProjectState implements vscode.Disposable {
         const text = dirty.getText();
         this.enqueue(() => text);
       }
-    } catch {this.history.forget();}
+    } catch {
+      this.history.forget();
+      this.executing?.manifestChanged?.(undefined);
+    }
   }
   async refresh(): Promise<void> {
     const current = documents(this.project).get(manifest);

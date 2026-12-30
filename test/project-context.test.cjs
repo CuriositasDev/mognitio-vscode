@@ -24,7 +24,7 @@ async function fixture(t, names=['src/example.mgn','src/other.mgn']) {
   t.after(() => fs.rm(root,{recursive:true,force:true}));
   await fs.mkdir(path.join(root,'src'));
   await fs.writeFile(path.join(root,'mognitio.toml'),toml('example'));
-  const state = {project:{root,folder:root},revision:0};
+  const state = {project:{root,folder:root,key:load().keyOf(await fs.stat(root,{bigint:true}))},revision:0};
   const saves = [], prompts = [], docs = [];
   for (const name of names) {
     const file = path.join(root,name);
@@ -242,4 +242,24 @@ test('pseudoterminal separates streaming UTF-8, control escapes, line input, EOF
   assert.match(output,/\[stdout\] 語\r\n\[stderr\] \\u\{1b\}\[2J/);
   assert.match(output,/Exit code 5/);
   assert(!output.includes('compiler'));
+});
+test('a retargeted workspace alias cannot redirect the approved document save',async t=>{
+  const f=await fixture(t,['src/example.mgn']);
+  const alias=path.join(f.root,'workspace'),other=path.join(f.root,'other');
+  await fs.mkdir(path.join(other,'src'),{recursive:true});
+  const foreign=path.join(other,'src/example.mgn');
+  await fs.writeFile(foreign,'unrelated');
+  await fs.symlink(f.root,alias);
+  f.state.project.folder=alias;
+  const doc=f.docs[0];
+  doc.uri=uri(path.join(alias,'src/example.mgn'));
+  doc.save=async()=>{f.saves.push(doc.uri.fsPath);await fs.writeFile(doc.uri.fsPath,'edited');doc.isDirty=false;return true;};
+  const attempt=f.prepare(async saved=>{
+    if(!saved){await fs.unlink(alias);await fs.symlink(other,alias);}
+  });
+  const [result]=await Promise.allSettled([attempt]);
+  assert.equal(await fs.readFile(foreign,'utf8'),'unrelated');
+  assert.deepEqual(f.saves,[]);
+  assert.equal(result.status,'rejected');
+  assert.match(result.reason.message,/destination|project changed/i);
 });

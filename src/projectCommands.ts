@@ -6,7 +6,7 @@ import {discover, keyOf, listInputs, Project, sameInputs, ubuntu} from './projec
 import {documents, ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
-import {Cancelled, prepareInputs} from './projectSave';
+import {Cancelled, checkLocation, prepareInputs} from './projectSave';
 import {ProjectSupervisor, ProjectCommand, SupervisorValidation} from './projectSupervisor';
 import {ProjectTerminal} from './projectTerminal';
 
@@ -27,7 +27,7 @@ function configuredPath(): string {
 }
 type Task = {
   command: ProjectCommand, project: Project, source: vscode.CancellationTokenSource,
-  supervisor?: ProjectSupervisor, cancel: () => void
+  supervisor?: ProjectSupervisor, cancel: () => void, publishing?: boolean
 };
 
 export class ProjectCommands {
@@ -41,6 +41,8 @@ export class ProjectCommands {
 
   foldersChanged(event: vscode.WorkspaceFoldersChangeEvent): void {
     this.workspaceGeneration++;
+    // A grant covers one protected workspace set. Revoke it even on additions.
+    for (const task of this.active.values()) if (task.publishing) task.cancel();
     for (const removed of event.removed) {
       for (const task of this.active.values()) if (task.project.folder === removed.uri.fsPath) task.cancel();
       for (const state of this.states.values()) if (state.project.folder === removed.uri.fsPath) this.drop(state);
@@ -215,32 +217,73 @@ export class ProjectCommands {
       await Promise.race([terminal.ready, new Promise<void>(resolve => token.onCancellationRequested(() => resolve()))]);
       checkSelection();
       terminal.note(titleOf(command) + ' · ' + root + ' · CLI ' + cli.version + ' · ' + cli.build);
-      const snapshot = await prepareInputs(state,checkSelection,validate,initialRevision);
-      checkSelection();
-      const tracking = state.executing = {stamps:snapshot.stamps, changed:false};
-      report('Running');
-      executing = true;
-      const result = await sup.execute({...validation(true),command,args,inputs:snapshot.files},{
-        started: () => {
-          if (command === 'run') {
-            if (entry && history.generation === generation && !state.disposed) history.args = args;
-            terminal.enableInput();
+      const saved = new Set<string>();
+      let approvedRevision = initialRevision;
+      const attempt = async () => {
+        const snapshot = await prepareInputs(state,checkSelection,validate,approvedRevision,saved);
+        checkSelection();
+        const revision = state.revision;
+        const membership = this.workspaceGeneration;
+        let grant: number | undefined;
+        const tracking: NonNullable<ProjectState['executing']> = {
+          stamps:snapshot.stamps, changed:false,
+          manifestChanged: current => {
+            if (task.publishing && (generation !== history.generation ||
+                JSON.stringify(entry) !== JSON.stringify(current))) task.cancel();
           }
-        },
-        stream:terminal.stream,
-        beforePublication: async () => {
-          report('Checking output destination');
-          await verifyRoot();
-          checkSelection();
-          return folders();
-        }
-      });
+        };
+        state.executing = tracking;
+        executing = true;
+        const result = await sup.execute({...validation(true),command,args,inputs:snapshot.files},{
+          beforeLaunch: () => {
+            checkSelection();
+            checkLocation(project);
+            return membership === this.workspaceGeneration && !tracking.changed &&
+              state.revision === revision && ![...documents(project).values()].some(doc => doc.isDirty);
+          },
+          started: () => {
+            report('Running');
+            if (command === 'run') {
+              if (entry && history.generation === generation && !state.disposed) history.args = args;
+              terminal.enableInput();
+            }
+          },
+          stream:terminal.stream,
+          beforePublication: async () => {
+            report('Checking output destination');
+            await verifyRoot();
+            checkSelection();
+            checkLocation(project);
+            grant = this.workspaceGeneration;
+            task.publishing = true;
+            return folders();
+          },
+          beforeCommit: () => {
+            checkSelection();
+            checkLocation(project);
+            return task.publishing === true && grant === this.workspaceGeneration;
+          }
+        });
+        return {snapshot,tracking,result};
+      };
+      let run = await attempt();
+      while (run.result.status === 'retry') {
+        state.executing = undefined;
+        executing = false;
+        checkSelection();
+        checkLocation(project);
+        report('Reviewing changed inputs');
+        // Require new approval even if an intervening edit was auto-saved.
+        approvedRevision = -1;
+        run = await attempt();
+      }
+      const {snapshot,tracking,result} = run;
       terminal.finish(result);
       completed = true;
-      if (result.artifact && entry && generation === history.generation && !state.disposed) {
+      if (result.artifact && !result.cleanupPending && entry && generation === history.generation && !state.disposed) {
         try {await history.remember(result.artifact,generation);}
         catch {history.discard(result.artifact.path); terminal.note('Cannot verify this output for future replacement. Check the file.');}
-      } else if (output && (result.status === 'pending' || result.status === 'failed')) history.discard(output.path);
+      } else if (output && (result.cleanupPending || result.status === 'pending' || result.status === 'failed')) history.discard(output.path);
       if (result.error || result.status === 'pending') {
         void vscode.window.showWarningMessage('Mognitio · ' + root + ' · ' + (result.error ?? 'Cleanup is pending.'));
       }
@@ -249,7 +292,7 @@ export class ProjectCommands {
         const unchanged = await listInputs(root).then(now => sameInputs(now,tracking.stamps),() => false);
         if (unchanged && terminal.available && !tracking.changed && !state.disposed && !this.closed) {
           links.attach(terminal.terminal,root,result.confirmedStderr,snapshot.files,terminal.write,terminal.cols,
-            () => !tracking.changed && vscode.workspace.isTrusted,folder);
+            () => !tracking.changed && vscode.workspace.isTrusted,folder,{key,stamps:snapshot.stamps});
         }
       }
     } catch (e) {
