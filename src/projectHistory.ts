@@ -1,26 +1,13 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
-import {createHash} from 'node:crypto';
+import {documents, InputReview} from './projectInputs';
 import {constants, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
 import {currentInput, entryOf, inputStamp, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
-  Project, readInputFile, relativeInput, sameInputs, stamp} from './projectContext';
+  Project, relativeInput, sameRoot} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
 function close(fd: FileHandle): void {void fd.close().catch(() => {});}
-
-export function documents(project: Project, review?: InputReview): Map<string, vscode.TextDocument> {
-  const result = new Map<string, vscode.TextDocument>();
-  for (const doc of vscode.workspace.textDocuments) {
-    if (doc.uri.scheme !== 'file') continue;
-    const name = relativeInput(project, doc.uri.fsPath);
-    review?.track(name,doc);
-    if (!name) continue;
-    if (result.has(name)) throw new Error('Close duplicate aliases for ' + name + ' and try again.');
-    result.set(name, doc);
-  }
-  return result;
-}
 
 // Only a decoded change advances the entry generation. An incomplete edit hides
 // candidates but does not turn a temporary syntax error into a different entry.
@@ -85,138 +72,6 @@ export class Candidates {
   }
 }
 
-/** Bind an editor snapshot to one stable, regular UTF-8 input, including UTF-8 BOM. */
-export async function verifiedSave(file: string, text: string, tracking?: ManifestTracking, name = path.basename(file)): Promise<string | undefined> {
-  if (typeof text !== 'string') return;
-  try {
-    const observed = await readInputFile(file,name,tracking);
-    if (observed && new TextDecoder('utf-8',{fatal:true}).decode(observed.bytes) === text) return observed.identity;
-  } catch { /* Missing, unsafe or undecodable inputs cannot verify an editor save. */ }
-}
-
-// Keep disk evidence from project selection through the launch decision.
-// Watcher and editor save events can arrive in either order. A save accounts
-// for one exact file stamp, never for a later write to the same path.
-export class InputReview {
-  private changes = new Map<string,string | undefined>();
-  private requiresReview = false;
-  private moved?: string;
-  private stamps?: Map<string,string>;
-  private initialDrafts = new Map<string,string | undefined>();
-  private pending = new Set<Promise<string | undefined>>();
-  private proofs = new Map<string,{file: string; text: string; value: string}>();
-  private generation = 0;
-
-  // An explicit undefined remembers a draft outside this project. An alias
-  // can move a draft in either direction, even as Auto Save makes it clean.
-  readonly drafts = new Map<vscode.TextDocument,string | undefined>();
-  constructor(private readonly tracking?: ManifestTracking) {}
-
-  track(name: string | undefined, doc: vscode.TextDocument): void {
-    if (this.drafts.has(doc)) {
-      const original = this.drafts.get(doc);
-      if (original !== name) this.moved ??= original ?? name;
-      if (doc.isClosed) this.drafts.delete(doc);
-    } else if (doc.isDirty && !doc.isClosed) {
-      this.drafts.set(doc,name);
-      if (!this.stamps && name && !this.initialDrafts.has(name)) {
-        this.initialDrafts.set(name,currentInput(doc.uri.fsPath,name,this.tracking?.manifestUnavailable));
-      }
-    }
-  }
-
-  checkDrafts(current: Map<string,vscode.TextDocument>): void {
-    for (const [doc,name] of this.drafts) {
-      if (name && !doc.isClosed && current.get(name) !== doc) this.moved ??= name;
-    }
-    if (this.moved) throw new Error('The save destination changed. Review ' + this.moved + ' before retrying.');
-  }
-
-  // A scan can straddle a verified save. Accept both ends of that transition,
-  // but remember any other observation even if the caller has to rescan.
-  beginScan() {
-    if (!this.stamps) return;
-    const before = new Map(this.stamps);
-    return (current: Map<string,string>) => {
-      if (before.size !== current.size) this.requiresReview = true;
-      for (const [name,value] of current) {
-        if (!before.has(name)) this.requiresReview = true;
-        else if (before.get(name) !== value) this.record(name,value);
-      }
-    };
-  }
-
-  observe(name: string, file: string, removed: boolean): string | undefined {
-    const value = removed ? undefined : currentInput(file,name,this.tracking?.manifestUnavailable);
-    this.record(name,value);
-    return value;
-  }
-  record(name: string, value?: string): void {
-    const expected = this.stamps ? this.stamps.get(name) : this.proofs.get(name)?.value;
-    if (!value || value !== expected) {
-      if (this.changes.has(name) && this.changes.get(name) !== value) this.requiresReview = true;
-      this.changes.set(name,value);
-    }
-  }
-  saved(name: string, file: string, text?: string): Promise<string | undefined> {
-    if (text === undefined) {
-      this.requiresReview = true;
-      return Promise.resolve(undefined);
-    }
-    const generation = this.generation;
-    const operation = verifiedSave(file,text,this.tracking,name).then(value => {
-      if (generation !== this.generation) return;
-      // A verified save may advance a stamp, but only a fresh confirmation
-      // can admit a new input, even if it disappears before the next scan.
-      const existing = this.stamps ? this.stamps.has(name) : this.initialDrafts.get(name) !== undefined;
-      if (!value || !existing) {this.requiresReview = true; return;}
-      if (this.changes.get(name) === value) this.changes.delete(name);
-      this.stamps?.set(name,value);
-      this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
-      return value;
-    });
-    this.pending.add(operation);
-    void operation.then(() => this.pending.delete(operation), () => this.pending.delete(operation));
-    return operation;
-  }
-  async account(name: string, file: string, text: string): Promise<string | undefined> {
-    await this.settled();
-    const proof = this.proofs.get(name);
-    // Keep the identity verified at notification time. The caller compares
-    // it with the scan, including a scan that preceded this save.
-    if (proof?.file === file && proof.text === createHash('sha256').update(text,'utf16le').digest('hex')) return proof.value;
-    return this.saved(name,file,text);
-  }
-  async settled(): Promise<void> {
-    while (this.pending.size) await Promise.all([...this.pending]);
-  }
-  get changed(): boolean {return this.pending.size > 0 || this.requiresReview || this.changes.size > 0;}
-  matches(current: Map<string,string>): boolean {
-    return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
-  }
-  reset(current: Map<string,string>): boolean {
-    const next = new Map(current);
-    // The initial scan may straddle Auto Save. Only an existing draft can
-    // transition from its selection stamp to a verified editor write.
-    if (!this.stamps) {
-      for (const [name,before] of this.initialDrafts) {
-        const after = this.proofs.get(name)?.value;
-        const seen = current.get(name);
-        if (seen !== before && (!after || seen !== after)) this.requiresReview = true;
-        if (after && seen === before) next.set(name,after);
-      }
-      this.initialDrafts.clear();
-    }
-    const changed = !this.matches(current);
-    this.generation++;
-    this.proofs.clear();
-    this.stamps = next;
-    this.changes.clear();
-    this.requiresReview = false;
-    return changed;
-  }
-}
-
 export class ProjectState implements vscode.Disposable, ManifestTracking {
   readonly history = new Candidates();
   readonly subscriptions: vscode.Disposable[] = [];
@@ -224,7 +79,6 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   private pending = 0;
   get observing(): boolean {return this.pending > 0;}
   revision = 0;
-  saved?: Set<string>;
   review?: InputReview;
   disposed = false;
   executing?: {
@@ -235,19 +89,20 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
 
   constructor(readonly project: Project, private directory: FileHandle | undefined,
               private onIdle?: (state: ProjectState) => void,
-              readonly lostRoot?: (project: Project) => void,
-              private readonly entryLost?: (project: Project) => void) {
+              readonly lostRoot?: (project: Project, reason?: string) => void,
+              private readonly entryLost?: (project: Project) => void,
+              readonly observeInput?: (key: string) => void) {
     const capture = (doc: vscode.TextDocument, edited: boolean, saved = false) => {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
       this.review?.track(name,doc);
       if (!name) return;
-      if (saved) this.saved?.add(name);
-      if (saved && this.review) {
-        let text: string | undefined;
-        try {text = doc.getText();} catch { /* A missing editor snapshot cannot account for a save. */ }
-        void this.review.saved(name,doc.uri.fsPath,text);
+      if (saved && !sameRoot(project)) {
+        this.review?.destinationChanged(name);
+        this.lostRoot?.(project,'The selected project changed. Select the project again.');
+        return;
       }
+      if (saved && this.review && !this.review.onSave(name,doc)) return;
       if (edited) {
         this.revision++;
         if (this.executing) this.executing.changed = true;
@@ -273,22 +128,13 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       const name = relativeInput(project, uri.fsPath);
       if (!name) return;
       const active = this.executing;
-      const review = this.review;
-      const value = review?.observe(name,uri.fsPath,removed);
+      const value = this.review ? this.review.observe(name,uri.fsPath,removed) :
+        removed ? undefined : currentInput(uri.fsPath,name,this);
+      if (active && (!value || value !== active.stamps.get(name))) active.changed = true;
       if (name === manifest) {
-        // A later asynchronous read may already see a restored file.
-        // Share the first observation with history and active operations.
         if (removed) this.forgetEntry();
-        const observed = (review || removed) ? value : currentInput(uri.fsPath,name,this.manifestUnavailable);
-        if (active && (!observed || observed !== active.stamps.get(name))) active.changed = true;
         this.disk();
-        return;
       }
-      if (!active) return;
-      if (removed || !active.stamps.has(name)) active.changed = true;
-      else void fs.lstat(uri.fsPath, {bigint:true}).then(s => {
-        if (stamp(s) !== active.stamps.get(name)) active.changed = true;
-      }, () => {active.changed = true;});
     };
     this.subscriptions.push(watcher, watcher.onDidChange(u => event(u,false)),
       watcher.onDidCreate(u => event(u,false)), watcher.onDidDelete(u => event(u,true)));
@@ -296,10 +142,9 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
 
   beginReview() {
     const review = this.review = new InputReview(this);
-    const saved = this.saved = new Set<string>();
     const initialRevision = this.revision;
     documents(this.project,review);
-    return {state:this,review,saved,initialRevision};
+    return {review,initialRevision};
   }
 
   async openDirectory(): Promise<void> {
@@ -349,7 +194,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     const observation = (async () => {
       const file = await fs.open(path.join(this.project.root, manifest), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        inputStamp(await file.stat({bigint:true}));
+        inputStamp(await file.stat({bigint:true}),this);
         return await file.readFile('utf8');
       } finally {await file.close();}
     })();

@@ -63,7 +63,8 @@ async function reconcile(): Promise<void> {
     expected = JSON.parse(await fs.readFile(process.env.MOGNITIO_EXPECTED_IDENTITY, 'utf8')).version;
   }
   for (const [key, config] of wanted) if (!sessions.has(key)) {
-    const session = new Session(key, config.folder, config.selector, output, expected, folder => projects?.manifestFor(folder));
+    const session = new Session(key, config.folder, config.selector, output, expected,
+      folder => projects?.manifestFor(folder), identity => projects?.observeInput(identity));
     sessions.set(key, session);
     try {
       await session.start();

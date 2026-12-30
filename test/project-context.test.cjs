@@ -7,7 +7,7 @@ const Module = require('node:module');
 const {buildSync} = require('esbuild');
 
 const code = buildSync({
-  stdin: {resolveDir: process.cwd(), contents: ['Context','History','Prompts','Save','Terminal']
+  stdin: {resolveDir: process.cwd(), contents: ['Context','History','Inputs','Prompts','Save','Terminal']
     .map(unit => 'export * from "./src/project'+unit+'";').join('\n')},
   bundle: true, platform: 'node', format: 'cjs', external: ['vscode'], write: false
 }).outputFiles[0].text;

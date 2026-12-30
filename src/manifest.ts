@@ -1,8 +1,20 @@
-/** Constant-space evidence collected while a raw notification establishes its first hash. */
+export type ManifestDisk = {hash: string; stamp: string};
+
+/** Receipt-time evidence and observations while a raw notification establishes its first hash. */
 export class ManifestBaseline {
   private observed = false;
   private disk?: string;
   private invalid = false;
+  private readonly confirmed?: string;
+  constructor(private readonly receipt: string | undefined, confirmed: ManifestDisk | undefined) {
+    // A pre-receipt silent change makes older confirmed bytes ineligible.
+    if (receipt !== undefined && receipt === confirmed?.stamp) this.confirmed = confirmed.hash;
+  }
+  acceptsRead(disk: string, initial: string, stable: boolean): boolean {
+    // Matching receipt metadata binds fresh bytes to this notification. Earlier
+    // confirmed bytes also permit harmless timestamp churn or same-content rewrites.
+    return this.receipt !== undefined && ((stable && initial === this.receipt) || disk === this.confirmed);
+  }
   observe(disk: string | undefined): void {
     if (disk === undefined || (this.observed && disk !== this.disk)) this.invalid = true;
     this.observed = true;
@@ -18,12 +30,15 @@ export class ManifestDiagnostics<T> {
   private disk?: string;
   private observed = false;
   private generation = 0;
+  private identity?: string;
   get revision(): number {return this.generation;}
-  get confirmedDisk(): string | undefined {return this.disk;}
+  get confirmedDisk(): ManifestDisk | undefined {
+    return this.disk !== undefined && this.identity !== undefined ? {hash:this.disk,stamp:this.identity} : undefined;
+  }
   matches(disk: string | undefined): boolean {return disk !== undefined && disk === this.disk;}
   private cached?: {disk: string, value: T};
   private waiting = true;
-  observe(disk: string | undefined): void {
+  observe(disk: string | undefined, identity?: string): void {
     if (disk === undefined || (this.observed && disk !== this.disk)) ++this.generation;
     this.observed = true;
     if (disk === undefined || disk !== this.disk) {
@@ -31,9 +46,10 @@ export class ManifestDiagnostics<T> {
       this.waiting = true;
     }
     this.disk = disk;
+    this.identity = identity;
   }
-  publish(disk: string | undefined, value: T): void {
-    this.observe(disk);
+  publish(disk: string | undefined, value: T, identity?: string): void {
+    this.observe(disk,identity);
     if (disk !== undefined) {
       this.cached = {disk, value};
       this.waiting = false;
