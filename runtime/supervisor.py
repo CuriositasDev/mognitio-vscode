@@ -107,6 +107,7 @@ class SourceWatch:
         self.libc = libc
         self.selector = selector
         self.paths = {}  # watch descriptor -> (project-relative directory, present at launch)
+        self.pending = set()
         self.manifest_replaced = False
         self.changed = set()
         self.error = None
@@ -130,7 +131,7 @@ class SourceWatch:
             self.stream = None
 
     def watch(self, path, initial):
-        if self.error:
+        if not self.stream or self.error:
             return
         fd = self.stream.fileno()
         mask = IN_MODIFY | IN_OPEN | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR | IN_DONT_FOLLOW
@@ -150,6 +151,7 @@ class SourceWatch:
         if not initial:
             # A file may have come and gone during registration. An empty
             # listing cannot recover the contents of an unstable directory.
+            self.pending.add(relative)
             after = os.lstat(path)
             if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
                 self.changed.add(relative + os.sep)
@@ -161,26 +163,34 @@ class SourceWatch:
             if path == relative or path.startswith(relative + os.sep):
                 if initial:
                     self.changed.add(relative + os.sep)
+                self.pending.discard(path)
                 self.paths.pop(wd)
                 self.libc.inotify_rm_watch(self.stream.fileno(), wd)
+
+    def draining(self, items):
+        # Our own directory and file opens also occupy the inotify queue.
+        # Consume events throughout both launch and final verification.
+        for index, item in enumerate(items):
+            if index and index % 512 == 0:
+                self.poll()
+            yield item
 
     def poll(self):
         # Process arrivals while the CLI runs. A directory reported as empty
         # can acquire and lose inputs before the next command checkpoint.
-        pending = set()
         try:
             while self.stream:
                 events = self.stream.read(65536)
                 if events:
-                    self.observe(events, pending)
-                elif pending:
-                    # Drain earlier opens before our own enumeration opens the directory.
-                    for relative in pending:
-                        try:
-                            collect_sources(self.root, self.changed, set(), self, relative)
-                        except (ValueError, OSError):
-                            self.changed.add(relative + os.sep)
-                    pending.clear()
+                    self.observe(events)
+                elif self.pending:
+                    # Drain earlier opens before each listing, including those
+                    # of nested directories discovered by the previous listing.
+                    relative = self.pending.pop()
+                    try:
+                        collect_sources(self.root, self.changed, set(), self, subtree=relative)
+                    except (ValueError, OSError):
+                        self.changed.add(relative + os.sep)
                 else:
                     break
                 # A positive observation is final for this launch. Do not
@@ -192,7 +202,7 @@ class SourceWatch:
             self.close()
         return self.changed
 
-    def observe(self, events, pending):
+    def observe(self, events):
         offset = 0
         while offset < len(events):
             wd, mask, _, size = INOTIFY_EVENT.unpack_from(events, offset)
@@ -206,7 +216,7 @@ class SourceWatch:
                 self.paths.pop(wd, None)
                 continue
             parent, _ = self.paths.get(wd, (None, None))
-            if parent is None or (mask & IN_OPEN and not (name and pending and mask & IN_ISDIR)):
+            if parent is None or (mask & IN_OPEN and not (name and self.pending and mask & IN_ISDIR)):
                 continue
             if not name:
                 self.changed.add(parent + os.sep)
@@ -218,7 +228,7 @@ class SourceWatch:
                 if mask & IN_OPEN:
                     # The CLI enumerates each source directory. If it could have
                     # visited this one before subscription, its inputs are unknown.
-                    if relative in pending:
+                    if relative in self.pending:
                         self.changed.add(relative + os.sep)
                 elif mask & (IN_DELETE | IN_MOVED_FROM):
                     self.detach(relative)
@@ -227,7 +237,6 @@ class SourceWatch:
                 elif mask & IN_CREATE:
                     try:
                         self.watch(os.path.join(self.root, relative), False)
-                        pending.add(relative)
                     except OSError:
                         self.changed.add(relative + os.sep)
             elif name.endswith('.mgn') or relative == 'mognitio.toml':
@@ -236,7 +245,7 @@ class SourceWatch:
                 self.changed.add(relative)
 
 
-def collect_sources(root, actual, unvisited, monitor=None, subtree=None):
+def collect_sources(root, actual, unvisited, monitor, *, initial=False, subtree=None):
     # Subscribe before listing each directory. A new name is then either in
     # the listing or queued, including in previously empty directories.
     source = os.path.join(root, subtree or 'src')
@@ -252,18 +261,25 @@ def collect_sources(root, actual, unvisited, monitor=None, subtree=None):
     def walk_error(error):
         raise error
 
-    if monitor and not subtree:
+    if initial:
         monitor.watch(source, True)
-    for parent, directories, files in os.walk(source, onerror=walk_error, followlinks=False):
+    walk = os.walk(source, onerror=walk_error, followlinks=False)
+    if not subtree:
+        walk = monitor.draining(walk)
+    for parent, directories, files in walk:
         if any(os.path.islink(os.path.join(parent, name)) for name in directories + files):
             raise ValueError('Source links are not supported.')
         relative = os.path.relpath(parent, root)
         unvisited.discard(relative)
         unvisited.update(os.path.join(relative, name) for name in directories)
         actual.update(os.path.join(relative, name) for name in files if name.endswith('.mgn'))
-        if monitor:
+        if initial or subtree:
             for name in directories:
-                monitor.watch(os.path.join(parent, name), not subtree)
+                monitor.watch(os.path.join(parent, name), initial)
+        if subtree:
+            # Children are pending until their own pre-subscription opens
+            # have been checked. Never descend into them here.
+            return
 
 
 class Supervisor:
@@ -570,8 +586,8 @@ class Supervisor:
             return raw
 
     def compare_entry(self, raw, expected):
-        project = tomllib.loads(raw.decode('utf-8'))['project']
-        if any(project.get(k) != v for k, v in expected.items()):
+        project = tomllib.loads(raw.decode('utf-8')).get('project')
+        if not isinstance(project, dict) or any(project.get(k) != v for k, v in expected.items()):
             self.send({'type': 'invalidated', 'reason': 'entry'})
             raise ValueError('The project entry changed. Confirm the operation again.')
 
@@ -770,7 +786,7 @@ class Supervisor:
                         pass
                     pipe.close()
 
-    def check_inputs(self, inputs, baseline=None, *, monitor=None):
+    def check_inputs(self, inputs, baseline=None):
         expected = set(inputs)
         changed = set()
         for _ in range(MAX_INPUT_SCANS):
@@ -779,7 +795,7 @@ class Supervisor:
             actual = {'mognitio.toml'}
             unvisited = set()
             try:
-                collect_sources(self.root, actual, unvisited, monitor)
+                collect_sources(self.root, actual, unvisited, self.source_events, initial=baseline is None)
                 break
             except FileNotFoundError as error:
                 if not error.filename:
@@ -799,7 +815,7 @@ class Supervisor:
                     item.st_size, item.st_mtime_ns, item.st_ctime_ns)
 
         observed = {}
-        for name, raw in inputs.items():
+        for name, raw in self.source_events.draining(inputs.items()):
             if os.path.isabs(name) or '..' in name.split('/'):
                 raise ValueError('Invalid input snapshot path.')
             filename = os.path.join(self.root, name)
@@ -895,7 +911,7 @@ class Supervisor:
         monitor = self.source_events = SourceWatch(self.root, self.libc, self.selector)
         monitor.watch(self.root, True)
         try:
-            launch_stamps = self.check_inputs(inputs, monitor=monitor)
+            launch_stamps = self.check_inputs(inputs)
         except InputScanLimit as error:
             return {'status': 'cancelled', 'error': str(error), 'outputComplete': True}
         except InputsChanged as change:

@@ -184,6 +184,7 @@ export class ProjectCommands {
       try {
         const operation = new ProjectOperation(command,project,state,this);
         this.active.set(project.key,operation);
+        this.links?.reviewStarted(state);
         await vscode.window.withProgress({location:vscode.ProgressLocation.Notification, cancellable:true,
           title:'Mognitio · ' + titleOf(command) + ' · ' + project.folder}, async (progress,token) => {
           const cancel = token.onCancellationRequested(() => operation.cancel());

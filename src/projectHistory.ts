@@ -193,8 +193,9 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   observeRead(name: string, read: Promise<{identity: string}>): void {
     const {review,executing} = this;
     if (name === manifest || (!review && !executing)) return;
+    const compare = review?.beginRead(name);
     this.trackSources(read.then(input => input.identity, () => undefined).then(value => {
-      review?.read(name,value);
+      compare?.(value);
       return !value || (!!executing && executing.stamps.get(name) !== value);
     }));
   }

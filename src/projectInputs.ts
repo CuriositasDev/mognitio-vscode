@@ -79,6 +79,7 @@ export class InputReview {
   // null means listed but not yet statted. undefined is a missing draft.
   private initialStamps = new Map<string,string | null | undefined>();
   private initialScans: InputsChanged[] = [];
+  private initialChecks: ((baseline: Map<string,string>) => void)[] = [];
   private initialDirectories = new Set<string>();
   private pending = new Set<Promise<unknown>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
@@ -98,12 +99,6 @@ export class InputReview {
     if (!this.initialScans.some(scan => scan.absent(name))) this.initialStamps.set(name,value);
   };
 
-  read(name: string, value?: string): void {
-    if (!value || this.stamps) {this.record(name,value); return;}
-    this.listed(name,value);
-    if (this.initialStamps.get(name) !== value) this.record(name,value);
-  }
-
   // VS Code may report only the parent. Watch newly seen directories before
   // reading them, until the supervisor takes over or the review ends.
   readonly watchDirectory = (dir: string, name: string, key: string): void => {
@@ -111,12 +106,15 @@ export class InputReview {
     this.directories.get(dir)?.close();
     const watcher = watch(dir,{persistent:false},(event,child) => {
       if (this.directories?.get(dir) !== watcher) return;
-      // Linux watches follow the inode when its directory leaves the project.
-      try {
-        if (keyOf(lstatSync(dir,{bigint:true})) !== key || realpathSync.native(dir) !== dir) {
-          return this.detach(dir);
-        }
-      } catch {return this.detach(dir);}
+      // Linux queues earlier child events before the directory's own rename
+      // or deletion. Detach at that boundary, even if the path vanished earlier.
+      if (!child || child === path.basename(dir)) {
+        try {
+          if (keyOf(lstatSync(dir,{bigint:true})) !== key || realpathSync.native(dir) !== dir) {
+            return this.detach(dir);
+          }
+        } catch {return this.detach(dir);}
+      }
       if (!child) this.record(name + path.sep);
       else if (event === 'rename') notifyInputs(vscode.Uri.file(path.join(dir,child)),'create');
     });
@@ -184,14 +182,31 @@ export class InputReview {
   // A scan can straddle a verified save. Accept both ends of that transition,
   // but remember any other observation even if the caller has to rescan.
   beginScan() {
-    // A complete diagnostic walk is also evidence during the first command walk.
-    if (!this.stamps) return (current: Map<string,string>) => this.interrupted(new InputsChanged([],current));
+    // Concurrent diagnostic results never establish initial membership.
+    // Compare them once the command has finished its first complete walk.
+    if (!this.stamps) return (current: Map<string,string>) => {
+      this.initialChecks.push(initial => this.compare(initial,current));
+    };
     const before = new Map(this.stamps);
     return (current: Map<string,string>) => this.compare(before,current);
   }
 
+  beginRead(name: string) {
+    const before = this.stamps?.get(name);
+    return (value?: string) => {
+      const compare = (prior?: string) => {
+        if (!value || value !== prior) this.record(name,value,prior !== undefined);
+      };
+      if (this.stamps) compare(before);
+      else this.initialChecks.push(initial => compare(initial.get(name)));
+    };
+  }
+
   compare(before: Map<string,string>, current: Map<string,string>): void {
-    for (const name of changedPaths(before,current)) this.record(name,before.has(name) ? current.get(name) : undefined);
+    for (const name of changedPaths(before,current)) {
+      const existed = before.has(name);
+      this.record(name,existed ? current.get(name) : undefined,existed);
+    }
   }
 
   // A rename target may first appear in a retry that is itself interrupted.
@@ -203,7 +218,10 @@ export class InputReview {
 
   interrupted(scan: InputsChanged): void {
     if (!this.stamps && scan.partial) this.additions(scan.partial);
-    for (const [name,value] of scan.partial ?? []) this.read(name,value);
+    for (const [name,value] of scan.partial ?? []) {
+      if (!this.stamps) this.listed(name,value);
+      if (this.stamps || this.initialStamps.get(name) !== value) this.record(name,value);
+    }
     for (const name of scan.paths) {
       if (this.stamps && name.endsWith(path.sep)) this.directoryChanged(name);
       else this.record(name);
@@ -295,6 +313,17 @@ export class InputReview {
         const seen = current.get(name);
         if (seen !== before && (!after || seen !== after)) this.record(name);
         if (after && seen === before) next.set(name,after);
+      }
+      if (this.initialChecks.length) {
+        // A diagnostic can finish on either side of a verified Auto Save.
+        // record() already accepts its verified end stamp.
+        const baseline = new Map(current);
+        for (const name of this.proofs.keys()) {
+          const prior = this.initialStamps.get(name);
+          if (prior) baseline.set(name,prior);
+        }
+        for (const check of this.initialChecks) check(baseline);
+        this.initialChecks.length = 0;
       }
     } else this.compare(this.stamps,current);
     // Reset the scan independently of the prompt. A retry can collect
