@@ -5,8 +5,8 @@
 - Use Test, Run and Build from the Command Palette in a trusted project. Select the CLI separately from the language server, pass literal arguments and stop an operation during setup or execution.
 - Review unsaved inputs before running a command. Recognize Auto Save, keep missing drafts visible and reject ambiguous or redirected saves, including edits opened through directory aliases.
 - Reuse file checks between consecutive saves. Verify the CLI, destination and current inputs before each save request. Ask again after edits, even across retries, and stop if the source tree keeps changing.
-- Review additions, changes and removals separately from completed saves. Ask again when a source changes during the initial scan, snapshot or final CLI checks, including saves that replace a file.
-- Cancelling before launch keeps completed saves and lets you select an unchanged previous build again. Replacing it still requires fresh approval.
+- Review added, changed and removed inputs separately from completed saves. Recheck files that disappear and directories that move during a scan, including the first scan.
+- Cancelling before launch keeps completed saves. If inputs change during compilation, stop before publishing. An unchanged previous build remains eligible for a fresh replacement decision.
 - Clear argument and replacement history when the project root or entry changes. Invalidate affected operations and links if the manifest becomes unsafe or source folders overlap, even with no editor open.
 - Keep the unsaved entry selected during diagnostic checks. Preserve approvals and independent builds across unrelated workspace changes.
 - Confirm output replacement for each Build. Remember conflicts with workspace inputs through publication, including temporary moves. Report a late conflict and exclude the published file from future replacement.

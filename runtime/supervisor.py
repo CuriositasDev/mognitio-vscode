@@ -23,6 +23,7 @@ from artifacts import Toolchain, OutputTarget
 
 MAX_FRAME = 32 * 1024 * 1024
 CAPTURE = 1024 * 1024
+MAX_INPUT_SCANS = 4
 
 
 class OperationCancelled(Exception):
@@ -579,27 +580,48 @@ class Supervisor:
                         pass
                     pipe.close()
 
-    def check_inputs(self, inputs):
-        self.check_root()
-        self.check_entry(self.expected_entry)
-        expected = set(inputs)
+    def input_names(self):
         actual = {'mognitio.toml'}
         source = os.path.join(self.root, 'src')
+        try:
+            directory = os.lstat(source)
+        except FileNotFoundError:
+            return actual
+        if not stat.S_ISDIR(directory.st_mode):
+            raise ValueError('Unsafe source directory.')
 
         def walk_error(error):
             raise error
 
-        if os.path.lexists(source) and (os.path.islink(source) or not os.path.isdir(source)):
-            raise ValueError('Unsafe source directory.')
-        tree = os.walk(source, onerror=walk_error, followlinks=False) if os.path.isdir(source) else ()
-        for parent, directories, files in tree:
+        for parent, directories, files in os.walk(source, onerror=walk_error, followlinks=False):
             if any(os.path.islink(os.path.join(parent, name)) for name in directories + files):
                 raise ValueError('Source links are not supported.')
             for name in files:
                 if name.endswith('.mgn'):
                     actual.add(os.path.relpath(os.path.join(parent, name), self.root))
-        if expected != actual:
-            raise InputsChanged('The project input set changed.', sorted(expected ^ actual))
+        return actual
+
+    def check_inputs(self, inputs):
+        expected = set(inputs)
+        changed = set()
+        for _ in range(MAX_INPUT_SCANS):
+            self.check_root()
+            self.check_entry(self.expected_entry)
+            try:
+                actual = self.input_names()
+                break
+            except FileNotFoundError as error:
+                # A directory disappeared between parent and child scans.
+                # Remember affected inputs even if the path comes back.
+                if not error.filename:
+                    raise
+                prefix = os.path.relpath(error.filename, self.root) + os.sep
+                changed.update(name for name in expected if name.startswith(prefix))
+        else:
+            raise ValueError('The source tree keeps changing. Retry the command.')
+        changed.update(expected ^ actual)
+        if changed:
+            raise InputsChanged('The project input set changed.', sorted(changed))
         for name, raw in inputs.items():
             if os.path.isabs(name) or '..' in name.split('/'):
                 raise ValueError('Invalid input snapshot path.')
@@ -773,6 +795,10 @@ class Supervisor:
                     result['status'] = 'cancelled'
                     if self.cancel_reason:
                         result['error'] = self.cancel_reason
+            except InputsChanged:
+                # The CLI already ran. Stop before publication without retrying
+                # the command or retiring the previous, untouched artifact.
+                result.update(status='cancelled', error='Project inputs changed. Output was not published. Run Build again.')
             except Exception as exc:
                 if type(exc).__name__ == 'PublicationUnknown':
                     result.update(status='pending', error=f'Publication result unknown. Inspect {self.target.path} before retrying.')

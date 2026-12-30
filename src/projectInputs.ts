@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
-import {changedPaths, currentInput, editorStamp, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
+import {changedPaths, currentInput, editorStamp, type InputsChanged, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
 
 export function documents(project: Project, review?: InputReview): Map<string, vscode.TextDocument> {
   const result = new Map<string, vscode.TextDocument>();
@@ -101,6 +101,16 @@ export class InputReview {
     for (const name of changedPaths(before,current)) this.record(name,before.has(name) ? current.get(name) : undefined);
   }
 
+  interrupted({paths,directory}: InputsChanged): void {
+    for (const name of paths) this.record(name);
+    if (!directory) return;
+    // Use the last complete scan for a missing subtree. During the first
+    // scan the directory itself may be the only known entry.
+    const prefix = directory + path.sep;
+    if (!this.stamps) {this.record(prefix); return;}
+    for (const name of this.stamps.keys()) if (name.startsWith(prefix)) this.record(name);
+  }
+
   observe(name: string, file: string, event: 'create' | 'change' | 'delete' = 'change'): string | undefined {
     const value = event === 'delete' ? undefined : currentInput(file,name,this.tracking);
     this.record(name,value,event !== 'create');
@@ -183,8 +193,9 @@ export class InputReview {
   }
 
   takeChanges(current: Map<string,string>) {
-    const groups: Record<string,string[]> = {Added:[], Modified:[], Removed:[], Temporary:[]};
+    const groups: Record<string,string[]> = {Added:[], Modified:[], Removed:[], Temporary:[], 'Changed directories':[]};
     for (const [name,existed] of this.affected) {
+      if (name.endsWith(path.sep)) {groups['Changed directories'].push(name); continue;}
       const group = current.has(name) ? (existed ? 'Modified' : 'Added') : (existed ? 'Removed' : 'Temporary');
       groups[group].push(name);
     }

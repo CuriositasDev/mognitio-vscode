@@ -295,6 +295,7 @@ sys.addaudithook(observe)
  const script=phase==='rename'?publication:path.join(f.directory,phase==='build'?'cli':'runtime/supervisor.py');
  const waitAt={
   saveCheck:'self.validate(data)',preflight:'self.validate(data)',compare:'content = stream.read()',validate:'self.validate(data)',build:'os.chmod(target,0o755)',
+  walk:'if any(os.path.islink(os.path.join(parent, name))',
   sourceOpen:'before = os.fstat(fd)',sourceRead:'content = stream.read()',
   autosave:'self.check_inputs(inputs)',launch:'generated = os.path.join(self.toolchain.private_directory',
   stage:'self.target.stage(generated',grant:'self.target.revalidate(self.publication_folders, self.may_write)',
@@ -626,6 +627,171 @@ for(const op of ['run','test','build'])for(const accept of [false,true]){
   assert.match(h.messages.join(''),accept?/Exit code 0/:/\[Mognitio\] cancelled/);
  });
 }
+
+for(const kind of ['write','replace','remove','comment'])test('Build input changed during compilation, '+kind,async t=>{
+ const h=await commandFixture(t,'build'),state=await priorBuild(h);
+ const original=fs.statSync(h.output).ino,bytes=fs.readFileSync(h.output);
+ const file=path.join(h.f.root,sourceName);
+ h.messages.length=0;
+ await h.pause('build',()=>{
+  if(kind==='replace'){
+   fs.writeFileSync(file+'.tmp','new source');
+   fs.renameSync(file+'.tmp',file);
+  }else if(kind==='remove')fs.unlinkSync(file);
+  else if(kind==='comment')fs.appendFileSync(path.join(h.f.root,manifestName),'\n# comment\n');
+  else fs.writeFileSync(file,'new source');
+  if(kind==='write')h.notify(sourceName);
+ });
+ assert.equal(fs.statSync(h.output).ino,original);
+ assert.deepEqual(fs.readFileSync(h.output),bytes);
+ assert(state.history.previous(h.output));
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+ assert.match(h.messages.join(''),/cancelled.*inputs changed.*not published/i);
+ assert.doesNotMatch(h.messages.join(''),/Built |failed/);
+ if(kind==='remove')fs.writeFileSync(file,'restored');
+ await h.commands.run('build');
+ assert.match(h.details.at(-1),/Replace previous build/);
+ assert.notEqual(fs.statSync(h.output).ino,original);
+ assert.deepEqual(h.errors,[]);
+});
+
+test('changed output during compilation still prevents replacement',async t=>{
+ const h=await commandFixture(t,'build');
+ await priorBuild(h);
+ await h.pause('build',()=>{
+  fs.writeFileSync(path.join(h.f.root,sourceName),'external');
+  fs.writeFileSync(h.output,'another program');
+ });
+ h.confirmations.length=0;
+ await h.commands.run('build');
+ assert(!h.confirmations.includes('Confirm Build Project'));
+ assert.match(h.errors.join(''),/previously published output changed|not a previous build/i);
+ assert.equal(fs.readFileSync(h.output,'utf8'),'another program');
+});
+
+function sourceLibrary(h){
+ const dir=path.join(h.f.root,'src/lib');
+ fs.mkdirSync(dir);
+ fs.writeFileSync(path.join(dir,'helper.mgn'),'helper');
+ return dir;
+}
+
+for(const phase of ['stat','read','supervisor'])for(const accept of [false,true]){
+ test('directory moves during '+phase+', accept='+accept,async t=>{
+  const h=await commandFixture(t,phase==='supervisor'?'walk':'validate'),dir=sourceLibrary(h);
+  const state=await priorBuild(h),before=fs.statSync(h.output).ino;
+  const move=()=>fs.renameSync(dir,path.join(h.f.root,'src/library'));
+  fs.unlinkSync(h.staged);
+  h.hooks.prompt=(title,action)=>{
+   if(title==='Confirm Build Project'){
+    if(phase==='stat')h.hooks.lstat=(name,...args)=>{
+     if(name===dir)move();
+     return fs.promises.lstat(name,...args);
+    };
+    if(phase==='read')h.hooks.enumerate=name=>{if(name===dir)move();};
+   }
+   if(title.startsWith('Project inputs changed')){
+    assert(!fs.existsSync(h.staged));
+    if(!accept)return;
+   }
+   return action;
+  };
+  if(phase==='supervisor')await h.pause('build',move);
+  else await h.commands.run('build');
+  assert.deepEqual(h.errors,[]);
+  assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+  assert.match(h.details.at(-1),/Removed: src\/lib\/helper\.mgn/);
+  assert.match(h.details.at(-1),/Added: src\/library\/helper\.mgn/);
+  assert.doesNotMatch(h.details.at(-1),/Temporary:/);
+  assert.equal(fs.statSync(h.output).ino!==before,accept);
+  assert.equal(fs.existsSync(h.staged),accept);
+  assert(state.history.previous(h.output));
+ });
+}
+
+for(const notify of [false,true])for(const accept of [false,true]){
+ test('initial scan loses a listed file, notify='+notify+' accept='+accept,async t=>{
+  const h=await commandFixture(t,'validate'),name='src/extra.mgn',file=path.join(h.f.root,name);
+  fs.writeFileSync(file,'extra');
+  h.hooks.lstat=(target,...args)=>{
+   if(target===file){
+    h.hooks.lstat=undefined;
+    fs.unlinkSync(file);
+    if(notify)h.hooks.deleted(h.f.root,name);
+   }
+   return fs.promises.lstat(target,...args);
+  };
+  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')&&!accept?undefined:action;
+  await h.commands.run('test');
+  assert.deepEqual(h.errors,[]);
+  assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+  assert.match(h.details.at(-1),/Removed: src\/extra\.mgn/);
+  assert.equal(fs.existsSync(path.join(h.f.root,'started')),accept);
+ });
+}
+
+for(const reader of ['initial','host','supervisor'])for(const repeat of [false,true]){
+ test('unstable source directories, '+reader+' repeat='+repeat,async t=>{
+  const h=await commandFixture(t,'validate'),dir=sourceLibrary(h);
+  const marker=path.join(h.f.root,'missed');
+  // Restore the old name before the next scan. No file stamp changes.
+  const hook=()=>{
+   h.hooks.enumerate=name=>{
+    if(name!==dir || (fs.existsSync(marker) && fs.statSync(marker).size>=(repeat?8:1)))return;
+    fs.appendFileSync(marker,'x');
+    fs.renameSync(dir,dir+'.away');
+    try{fs.readdirSync(dir);}finally{fs.renameSync(dir+'.away',dir);}
+   };
+  };
+  if(reader==='supervisor'){
+   fs.appendFileSync(path.join(h.f.directory,'runtime/artifacts.py'),`
+scan = os.scandir
+def moving(directory):
+    marker = Path(${JSON.stringify(marker)})
+    if directory != ${JSON.stringify(dir)} or (marker.exists() and marker.stat().st_size >= ${repeat?8:1}):
+        return scan(directory)
+    with marker.open('a') as f:
+        f.write('x')
+    os.rename(directory, directory + '.away')
+    try:
+        return scan(directory)
+    finally:
+        os.rename(directory + '.away', directory)
+os.scandir = moving
+`);
+  }else if(reader==='initial')hook();
+  h.hooks.prompt=(title,action)=>{
+   if(title==='Confirm Test Project' && reader==='host')hook();
+   return title.startsWith('Project inputs changed')?undefined:action;
+  };
+  await h.commands.run('test');
+  assert(!fs.existsSync(path.join(h.f.root,'started')));
+  if(repeat){
+   assert.equal(fs.statSync(marker).size,4);
+   assert.match(h.errors.join(''),/inputs changed|source tree keeps changing/i);
+  }else{
+   assert.deepEqual(h.errors,[]);
+   assert.match(h.confirmations.at(-1),/Project inputs changed/);
+   assert.match(h.details.at(-1),reader==='initial'?/Changed directories: src\/lib\//:/Modified: src\/lib\/helper\.mgn/);
+  }
+ });
+}
+
+for(const reader of ['host','supervisor'])test('directory scan rejects links, '+reader,async t=>{
+ const h=await commandFixture(t,reader==='supervisor'?'walk':'validate'),dir=sourceLibrary(h);
+ const link=()=>{fs.renameSync(dir,dir+'.away');fs.symlinkSync(dir+'.away',dir);};
+ if(reader==='supervisor')await h.pause('test',link,/links are not supported/i);
+ else{
+  h.hooks.lstat=(name,...args)=>{
+   if(name===dir)link();
+   return fs.promises.lstat(name,...args);
+  };
+  await h.commands.run('test');
+  assert.match(h.errors.join(''),/unsafe source directory/i);
+ }
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
 
 // Hold the descriptor open in either reader while the directory entry changes.
 async function duringSourceRead(h,phase,op,change,error){
