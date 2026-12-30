@@ -44,7 +44,7 @@ function retryScan(state: ProjectState, error: unknown, attempt: number): boolea
 export async function initialInputs(state: ProjectState, guard: () => void) {
   for (let attempt = 1; ; attempt++) {
     guard();
-    try {return await listInputs(state.project.root,state);}
+    try {return (await inspectInputs(state.project.root,state,{listed:state.review?.listed})).stamps;}
     catch (error) {if (!retryScan(state,error,attempt)) throw error;}
   }
 }

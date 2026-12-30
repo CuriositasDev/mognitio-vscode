@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import {documents, InputReview, watchInputs} from './projectInputs';
 import {constants, lstatSync, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {currentInput, editorStamp, entryOf, inputStamp, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
+import {changedPaths, currentInput, editorStamp, entryOf, inputStamp, InputsChanged, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
   Project, relativeInput, sameRoot} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
@@ -159,12 +159,31 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   private created(name: string, file: string): void {
     const {review,executing} = this;
     if (!review && !executing) return;
-    try {if (!lstatSync(file).isDirectory()) return;} catch { /* Verify or invalidate below. */ }
-    const scan = inspectInputs(this.project.root,this,name).then(({stamps}) => {
-      for (const input of stamps.keys()) review?.record(input,undefined,false);
-      return stamps.size > 0;
-    }, () => {
-      review?.record(name + path.sep);
+    try {if (!lstatSync(file,{throwIfNoEntry:false})?.isDirectory()) return;} catch { /* Verify below. */ }
+    const scan = inspectInputs(this.project.root,this,{subtree:name,directory:review?.watchDirectory});
+    this.observeSources(scan.then(result => result.stamps),name);
+  }
+
+  // An earlier terminal may inspect the disk during a newer operation. Use
+  // the active operation's baseline, never the contents of the old result.
+  observeSources(inputs: Promise<Map<string,string>>, subtree?: string): void {
+    const {review,executing} = this;
+    if (!review && !executing) return;
+    const compare = !subtree && review?.beginScan();
+    const scan = inputs.then(stamps => {
+      if (subtree) {
+        for (const input of stamps.keys()) review?.record(input,undefined,false);
+        return stamps.size > 0;
+      }
+      if (compare) compare(stamps);
+      // Manifest reads already go through the shared entry observer.
+      if (executing) {
+        for (const name of changedPaths(executing.stamps,stamps)) if (name !== manifest) return true;
+      }
+      return false;
+    }, error => {
+      if (!subtree && error instanceof InputsChanged) review?.interrupted(error);
+      else review?.record((subtree ?? 'src') + path.sep);
       return true;
     }).then(changed => {
       if (changed && executing && executing === this.executing) {

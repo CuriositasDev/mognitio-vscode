@@ -274,7 +274,10 @@ export async function listInputs(root: string, tracking?: InputTracking): Promis
   return (await inspectInputs(root,tracking)).stamps;
 }
 
-export async function inspectInputs(root: string, tracking?: InputTracking, subtree?: string) {
+export async function inspectInputs(root: string, tracking?: InputTracking, options: {
+  subtree?: string; directory?: (dir: string, name: string) => void; listed?: (name: string, value: string) => void;
+} = {}) {
+  const {subtree,directory,listed} = options;
   const stamps = new Map<string,string>();
   const directories = new Map<string,string | undefined>();
   const add = async (name: string) => {
@@ -284,7 +287,9 @@ export async function inspectInputs(root: string, tracking?: InputTracking, subt
     if (!st.isFile() || st.nlink !== 1n || await fs.realpath(file) !== file) {
       throw new Error('Unsafe project input: ' + file + '. Use regular files without links.');
     }
-    stamps.set(name, stamp(st));
+    const value = stamp(st);
+    stamps.set(name,value);
+    listed?.(name,value);
   };
   const children = async (name: string) => {
     const dir = path.join(root, name);
@@ -292,6 +297,7 @@ export async function inspectInputs(root: string, tracking?: InputTracking, subt
     directories.set(name,st && stamp(st));
     if (!st) return [];
     if (!st.isDirectory() || await fs.realpath(dir) !== dir) throw new Error('Unsafe source directory: ' + dir);
+    directory?.(dir,name);
     return fs.readdir(dir,{withFileTypes:true});
   };
   const unvisited = new Set([subtree ?? 'src']);

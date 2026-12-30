@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
-import {readInputFile, keyOf, listInputs, manifest, matchesInput, type ManifestObserver, relativeInput} from './projectContext';
+import {readInputFile, keyOf, listInputs, manifest, matchesInput, relativeInput} from './projectContext';
+import type {ProjectState} from './projectHistory';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {type DiskEvent, watchInputs} from './projectInputs';
@@ -25,7 +26,7 @@ export class ProjectLinks implements vscode.Disposable {
   private subscriptions: vscode.Disposable[] = [];
   private disposed = false;
   constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string, failure?: string) => void,
-              private readonly manifestFor?: (folder: string, key: string) => ManifestObserver | undefined,
+              private readonly observerFor?: (folder: string, key: string) => ProjectState | undefined,
               private readonly checkWorkspace?: () => void,
               private readonly observeInput?: (key: string) => void) {
     const provider: vscode.TerminalLinkProvider<Link> = {
@@ -92,8 +93,8 @@ export class ProjectLinks implements vscode.Disposable {
       label: d.file + ' (' + d.line + ', ' + d.column + ')', message: d.phase + ': ' + d.message, related: d.related};
   }
 
-  private observer(state: Result): ManifestObserver | undefined {
-    if (state.workspaceRoot && state.rootIdentity) return this.manifestFor?.(state.workspaceRoot,state.rootIdentity);
+  private observer(state: Result) {
+    if (state.workspaceRoot && state.rootIdentity) return this.observerFor?.(state.workspaceRoot,state.rootIdentity);
   }
 
   private manifestUnavailable(state: Result): void {
@@ -101,7 +102,7 @@ export class ProjectLinks implements vscode.Disposable {
   }
 
   private tracking(state: Result) {
-    return {observeManifest:this.observer(state), observeInput:this.observeInput,
+    return {observeManifest:this.observer(state)?.observeManifest, observeInput:this.observeInput,
       manifestUnavailable:() => this.manifestUnavailable(state)};
   }
 
@@ -195,7 +196,9 @@ export class ProjectLinks implements vscode.Disposable {
     try {
       const root = state.root;
       if (!await this.checkProject(state)) return false;
-      const names = await listInputs(root,this.tracking(state));
+      const listing = listInputs(root,this.tracking(state));
+      this.observer(state)?.observeSources(listing);
+      const names = await listing;
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
         throw Error('Changed source set');
       }
@@ -219,7 +222,7 @@ export class ProjectLinks implements vscode.Disposable {
 
   private documentChanged(state: Result, record: Input, document: vscode.TextDocument): boolean {
     const text = document.getText();
-    if (record.name === manifest) this.observer(state)?.(text);
+    if (record.name === manifest) this.observer(state)?.observeManifest(text);
     return digest(text) !== record.textHash;
   }
 

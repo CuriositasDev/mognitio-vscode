@@ -47,6 +47,7 @@ export class ProjectOperation {
   };
 
   async dispose(): Promise<void> {
+    this.selection.review.dispose();
     this.publication?.dispose();
     await this.supervisor?.dispose();
     this.source.dispose();
@@ -196,6 +197,7 @@ export class ProjectOperation {
         return allowed;
       },
       started: () => {
+        review.dispose();
         state.review = undefined;
         report('Running');
         if (command === 'run') {
