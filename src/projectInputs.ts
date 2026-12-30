@@ -6,6 +6,7 @@ import {changedPaths, currentInput, editorStamp, InputsChanged, keyOf, manifest,
 
 export type DiskEvent = 'change' | 'create' | 'delete';
 const textHash = (text: string) => createHash('sha256').update(text,'utf16le').digest('hex');
+type Scope = (name: string, present: boolean) => boolean;
 type Listener = (name: string, kind: DiskEvent, file: string) => void;
 const watches = new Map<string,{listeners: Set<Listener>; subscriptions: vscode.Disposable[]}>();
 
@@ -118,23 +119,28 @@ export class InputReview {
 
   // VS Code may report only the parent. Watch newly seen directories before
   // reading them, until the supervisor takes over or the review ends.
-  readonly watchDirectory = (dir: string, name: string, key: string): void => {
-    if (!this.directories) return;
-    // A child watch follows its inode without reporting a move of an
-    // ancestor. Listen for the ancestor's own move on the same event queue.
-    let base = dir;
-    for (let parent = path.dirname(name); parent !== '.'; parent = path.dirname(parent)) {
-      base = path.dirname(base);
-      if (this.directories.has(base)) break;
-      this.subscribe(base,parent,keyOf(lstatSync(base,{bigint:true})),false);
+  readonly watchDirectory = (dir: string, name: string, listedKey: string): void => {
+    const root = this.tracking?.project?.root;
+    if (!this.directories || !root) return;
+    // A parent's entry reports exactly which child moved. A watch on
+    // the child itself cannot distinguish a move from a namesake file.
+    let parent = root;
+    for (const part of name.split(path.sep)) {
+      this.subscribe(parent,path.relative(root,parent),false);
+      parent = path.join(parent,part);
     }
-    this.subscribe(dir,name,key,true);
+    this.subscribe(dir,name,true,listedKey);
   };
 
-  private subscribe(dir: string, name: string, key: string, children: boolean): void {
+  private subscribe(dir: string, name: string, children: boolean, listedKey?: string): void {
     const entries = this.directories;
     if (!entries) return;
-    const current = entries.get(dir);
+    // realpath() yielded after the asynchronous stat. Resolve the identity
+    // here, on the same turn as reuse/registration and before readdir().
+    const stat = lstatSync(dir,{bigint:true});
+    if (!stat.isDirectory()) throw Error('Unsafe source directory: ' + dir);
+    const key = keyOf(stat), current = entries.get(dir);
+    if (listedKey && key !== listedKey) this.record(name + path.sep);
     if (current?.key === key) {
       current.children ||= children;
       return;
@@ -143,20 +149,18 @@ export class InputReview {
     const watcher = watch(dir,{persistent:false},(event,child) => {
       const entry = entries.get(dir);
       if (entry?.watcher !== watcher) return;
-      // Linux queues earlier child events before the directory's own rename
-      // or deletion. Detach at that boundary, even if the path vanished earlier.
-      if (!child || child === path.basename(dir)) {
+      if (!child) {this.record((name || 'src') + path.sep); return;}
+      if (event !== 'rename') return;
+      const file = path.join(dir,child);
+      const nested = entries.get(file);
+      if (nested) {
         try {
-          if (keyOf(lstatSync(dir,{bigint:true})) !== key || realpathSync.native(dir) !== dir) {
-            return this.detach(dir);
-          }
-        } catch {return this.detach(dir);}
+          if (keyOf(lstatSync(file,{bigint:true})) !== nested.key || realpathSync.native(file) !== file) this.detach(file);
+        } catch {this.detach(file);}
       }
-      if (!entry.children) return;
-      if (!child) this.record(name + path.sep);
-      else if (event === 'rename') notifyInputs(vscode.Uri.file(path.join(dir,child)),'create');
+      if (entry.children) notifyInputs(vscode.Uri.file(file),'create');
     });
-    watcher.on('error',() => this.record(name + path.sep));
+    watcher.on('error',() => this.record((name || 'src') + path.sep));
     entries.set(dir,{key,watcher,children});
   }
 
@@ -219,11 +223,11 @@ export class InputReview {
 
   // A scan can straddle a verified save. Accept both ends of that transition,
   // but remember any other observation even if the caller has to rescan.
-  beginScan() {
+  beginScan(scope?: Scope) {
     // The first directory listing establishes membership. Compare stamps
     // once the command has finished its first complete walk.
     if (!this.stamps) return (current: Map<string,string>) => {
-      this.initialChecks.push(initial => this.compare(initial,current));
+      this.initialChecks.push(initial => this.compare(initial,current,scope));
     };
     const before = new Map(this.stamps);
     return (current: Map<string,string>) => this.compare(before,current);
@@ -255,8 +259,9 @@ export class InputReview {
     };
   }
 
-  compare(before: Map<string,string>, current: Map<string,string>): void {
+  compare(before: Map<string,string>, current: Map<string,string>, scope?: Scope): void {
     for (const name of changedPaths(before,current)) {
+      if (scope && !scope(name,current.has(name))) continue;
       const existed = before.has(name);
       this.record(name,existed ? current.get(name) : undefined,existed);
     }
@@ -269,9 +274,10 @@ export class InputReview {
     }
   }
 
-  interrupted(scan: InputsChanged): void {
-    if (!this.stamps && scan.partial) this.additions(scan.partial);
+  interrupted(scan: InputsChanged, scope?: Scope): void {
+    if (!this.stamps && scan.partial && !scope) this.additions(scan.partial);
     for (const [name,value] of scan.partial ?? []) {
+      if (scope && !scope(name,true)) continue;
       if (!this.stamps) this.listed(name,value);
       if (this.stamps || this.initialStamps.get(name) !== value) this.record(name,value);
     }
@@ -280,12 +286,25 @@ export class InputReview {
       else this.record(name);
     }
     // Interpret deletions against earlier listings, never their own failed stat.
-    if (!this.stamps && scan.partial) this.initialScans.push(scan);
+    if (!this.stamps && scan.partial) {
+      if (!scope) this.initialScans.push(scan);
+      else this.initialChecks.push(initial => {
+        for (const name of initial.keys()) if (scope(name,false) && scan.absent(name)) this.record(name);
+      });
+    }
     for (const name of this.stamps?.keys() ?? []) if (scan.absent(name)) this.record(name);
   }
 
-  directoryChanged(prefix: string): void {
-    if (!this.stamps) {this.initialDirectories.add(prefix); return;}
+  directoryChanged(prefix: string, created = false): void {
+    if (!this.stamps) {
+      // A creation precedes both the command and notification scans.
+      // Its descendants were absent unless an earlier listing says otherwise.
+      const dir = prefix.slice(0,-1);
+      if (created && dir && !this.initialDirectories.has(prefix) && !this.enumerated.has(dir) &&
+          !this.enumerated.get(path.dirname(dir))?.has(path.basename(dir))) this.enumerated.set(dir,new Set());
+      this.initialDirectories.add(prefix);
+      return;
+    }
     for (const name of this.stamps.keys()) if (name.startsWith(prefix)) this.record(name);
   }
 

@@ -85,7 +85,10 @@ export class ProjectOperation {
     this.guard();
     if (pending) throw new Error(pending);
     this.supervisor = new ProjectSupervisor(this.host.extensionPath,root,this.id,reason => {
-      if (reason === 'entry') this.state.forgetEntry();
+      if (reason === 'inputs') {
+        const {folder,key} = this.project;
+        this.host.resultLinks().invalidate(root,folder,key,'The compiler inputs changed.');
+      } else if (reason === 'entry') this.state.forgetEntry();
       else this.host.lostRoot(this.project, reason === 'manifest' ?
         'The project manifest became unavailable. Select the project again.' : undefined);
     });
@@ -187,7 +190,7 @@ export class ProjectOperation {
       if (diskChanged) throw new Error(reason);
       return this.destination(approval,report);
     };
-    const result = await supervisor.execute({workspaceFolders,output,expectedEntry:entry,command,args,inputs:snapshot.files},{
+    const execution = supervisor.execute({workspaceFolders,output,expectedEntry:entry,command,args,inputs:snapshot.files},{
       beforeLaunch: () => {
         this.check(approval);
         checkLocation(state);
@@ -215,6 +218,8 @@ export class ProjectOperation {
         return !state.observing && !this.source.token.isCancellationRequested;
       }
     });
+    if (output) tracking.build = execution.then(() => {},() => {});
+    const result = await execution;
     if (result.status === 'retry' && result.workspaceFolder && !this.removed(result.workspaceFolder,membership,workspaceFolders)) {
       throw new Error(result.error ?? 'Cannot verify a workspace folder.');
     }

@@ -257,6 +257,27 @@ export function discover(folders: string[], inspect = resolveFolder, exclude?: (
   return {projects,problems,observed,current};
 }
 
+// A directory listing establishes absence. A file's stat establishes its
+// identity. A diagnostic scan crossing a new selection can have done either.
+function pendingParent(name: string, pending?: ReadonlySet<string>): boolean {
+  for (let end = name.lastIndexOf(path.sep); end > 0; end = name.lastIndexOf(path.sep,end - 1)) {
+    if (pending?.has(name.slice(0,end))) return true;
+  }
+  return false;
+}
+
+export class InputScan {
+  readonly stamps = new Map<string,string>();
+  readonly unvisited: Set<string>;
+  constructor(subtree = 'src') {this.unvisited = new Set([subtree]);}
+
+  remaining() {
+    if (!this.stamps.size) return;
+    const seen = new Set(this.stamps.keys()), pending = new Set(this.unvisited);
+    return (name: string, present: boolean) => present ? !seen.has(name) : pendingParent(name,pending);
+  }
+}
+
 // Only a known change to a project input can be resolved by fresh consent.
 export class InputsChanged extends Error {
   constructor(readonly paths: string[], readonly partial?: ReadonlyMap<string,string>,
@@ -266,24 +287,20 @@ export class InputsChanged extends Error {
 
   // An interrupted walk says nothing about a listed but unread subtree.
   absent(name: string): boolean {
-    if (!this.partial || this.partial.has(name)) return false;
-    for (let end = name.lastIndexOf(path.sep); end > 0; end = name.lastIndexOf(path.sep,end - 1)) {
-      if (this.unvisited?.has(name.slice(0,end))) return false;
-    }
-    return true;
+    return !!this.partial && !this.partial.has(name) && !pendingParent(name,this.unvisited);
   }
 }
 
-export async function listInputs(root: string, tracking?: InputTracking): Promise<Map<string,string>> {
-  return (await inspectInputs(root,tracking)).stamps;
+export async function listInputs(root: string, tracking?: InputTracking, scan?: InputScan): Promise<Map<string,string>> {
+  return (await inspectInputs(root,tracking,{scan})).stamps;
 }
 
 export async function inspectInputs(root: string, tracking?: InputTracking, options: {
-  subtree?: string; directory?: (dir: string, name: string, key: string) => void;
+  scan?: InputScan; subtree?: string; directory?: (dir: string, name: string, key: string) => void;
   listed?: (name: string, value: string | null) => void;
 } = {}) {
   const {subtree,directory,listed} = options;
-  const stamps = new Map<string,string>();
+  const {stamps,unvisited} = options.scan ?? new InputScan(subtree);
   const directories = new Map<string,string | undefined>();
   const add = async (name: string) => {
     const file = path.join(root, name);
@@ -305,7 +322,6 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     directory?.(dir,name,keyOf(st));
     return fs.readdir(dir,{withFileTypes:true});
   };
-  const unvisited = new Set([subtree ?? 'src']);
   if (!subtree) {
     try {await add(manifest);} catch (error) {tracking?.manifestUnavailable?.(); throw error;}
   }
@@ -320,9 +336,11 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     unvisited.delete(name);
     const removed: string[] = [];
     if (!subtree) tracking?.observeDirectory?.(name,entries);
+    // A new selection can arrive while a sibling file's stat is pending.
+    for (const entry of entries) if (entry.isDirectory()) unvisited.add(path.join(name,entry.name));
     for (const entry of entries) {
+      if (entry.isDirectory()) continue;
       const child = path.join(name, entry.name);
-      if (entry.isDirectory()) {unvisited.add(child); continue;}
       if (entry.isSymbolicLink()) throw new Error('Remove the link from the source tree: ' + child);
       if (!entry.name.endsWith('.mgn')) continue;
       try {await add(child);}

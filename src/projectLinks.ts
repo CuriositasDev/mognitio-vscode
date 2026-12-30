@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
-import {readInputFile, keyOf, listInputs, manifest, matchesInput, relativeInput, type ManifestTracking, type SourceRead} from './projectContext';
+import {readInputFile, InputScan, keyOf, listInputs, manifest, matchesInput, relativeInput, type ManifestTracking, type SourceRead} from './projectContext';
 import type {ProjectState} from './projectHistory';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
@@ -17,6 +17,7 @@ interface Result {
   workspaceRoot?: string; pending?: Promise<void>; inputNames: Set<string>; revision: number;
   reason?: string; timer?: ReturnType<typeof setTimeout>;
 }
+type Membership = Pick<Result,'root'|'workspaceRoot'|'rootIdentity'>;
 interface Link extends vscode.TerminalLink {terminal: vscode.Terminal; key: string; generation: number}
 const editorText = (bytes: Buffer) => new TextDecoder('utf-8', {fatal: true}).decode(bytes);
 
@@ -94,15 +95,18 @@ export class ProjectLinks implements vscode.Disposable {
       label: d.file + ' (' + d.line + ', ' + d.column + ')', message: d.phase + ': ' + d.message, related: d.related};
   }
 
-  private observer(state: Result) {
+  private observer(state: Membership) {
     if (state.workspaceRoot && state.rootIdentity) return this.observerFor?.(state.workspaceRoot,state.rootIdentity);
   }
 
-  private manifestUnavailable(state: Result): void {
+  private manifestUnavailable(state: Membership): void {
     this.loseMembership(state, 'The project manifest was removed or replaced.', 'manifest');
   }
 
-  private tracking(state: Result): ManifestTracking {
+  private tracking({root,workspaceRoot,rootIdentity}: Result): ManifestTracking {
+    // An in-flight check owns its membership until the read completes,
+    // even when closing the result terminal releases all link data.
+    const state = {root,workspaceRoot,rootIdentity};
     return {
       observeInput:this.observeInput,
       observeDirectory:(dir,entries) => this.observer(state)?.observeDirectory?.(dir,entries),
@@ -120,7 +124,7 @@ export class ProjectLinks implements vscode.Disposable {
     for (const subscribe of this.inFlight) subscribe(observer);
   }
 
-  private share<T>(state: Result, pending: Promise<T>, observe: (observer: ProjectState) => void): Promise<T> {
+  private share<T>(state: Membership, pending: Promise<T>, observe: (observer: ProjectState) => void): Promise<T> {
     const {workspaceRoot,rootIdentity} = state;
     const subscribe = (observer: ProjectState) => {
       if (observer.project.folder === workspaceRoot && observer.project.key === rootIdentity) observe(observer);
@@ -240,8 +244,9 @@ export class ProjectLinks implements vscode.Disposable {
     try {
       const root = state.root;
       if (!await this.checkProject(state)) return false;
-      const listing = listInputs(root,this.tracking(state));
-      const names = await this.share(state,listing,project => project.observeSources(listing));
+      const scan = new InputScan();
+      const listing = listInputs(root,this.tracking(state),scan);
+      const names = await this.share(state,listing,project => project.observeSources(listing,{scan}));
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
         throw Error('Changed source set');
       }
@@ -276,7 +281,7 @@ export class ProjectLinks implements vscode.Disposable {
     if (await this.checkProject(state)) this.retire(state, reason);
   }
 
-  private loseMembership(state: Result, reason: string, cause: 'root' | 'manifest' = 'root'): void {
+  private loseMembership(state: Membership, reason: string, cause: 'root' | 'manifest' = 'root'): void {
     const root = state.root, folder = state.workspaceRoot, key = state.rootIdentity;
     if (root === undefined || folder === undefined || key === undefined) return;
     const siblings = [...this.results.values()].filter(result =>
@@ -320,7 +325,11 @@ export class ProjectLinks implements vscode.Disposable {
     state.timer = setTimeout(() => {
       state.timer = undefined;
       const generation = state.generation;
-      void this.guarded(state, generation, () => this.render(state)).catch(() => this.inputFailure(state, 'The compiler inputs could not be verified.'));
+      // A resize must not traverse a new subtree while the compiler's
+      // access to its contents is being monitored. Revalidate afterwards.
+      const build = this.observer(state)?.executing?.build;
+      void Promise.resolve(build).then(() => this.guarded(state, generation, () => this.render(state)))
+        .catch(() => this.inputFailure(state, 'The compiler inputs could not be verified.'));
     }, 25);
   }
 
@@ -409,11 +418,11 @@ export class ProjectLinks implements vscode.Disposable {
   invalidateAll(): void {
     for (const state of this.results.values()) this.retire(state, 'Workspace trust changed.');
   }
-  invalidate(root: string, folder?: string, key?: string): void {
+  invalidate(root: string, folder?: string, key?: string, reason = 'The project operation is no longer current.'): void {
     const resolved = path.resolve(root);
     for (const state of this.results.values()) {
       if (state.root === resolved && (!folder || folder === state.workspaceRoot) && (!key || key === state.rootIdentity)) {
-        this.retire(state, 'The project operation is no longer current.');
+        this.retire(state,reason);
       }
     }
   }

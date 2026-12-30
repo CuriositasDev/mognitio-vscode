@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import {documents, InputReview, watchInputs} from './projectInputs';
 import {constants, lstatSync, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {changedPaths, currentInput, editorStamp, entryOf, inputStamp, InputsChanged, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking, type SourceRead,
+import {changedPaths, currentInput, editorStamp, entryOf, inputStamp, InputsChanged, type InputScan, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking, type SourceRead,
   Project, relativeInput, sameRoot} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
@@ -83,6 +83,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   disposed = false;
   executing?: {
     stamps: Map<string,string>, changed: boolean, diskChanged?: () => void,
+    build?: Promise<void>;
     observing?: (pending: boolean) => void,
     manifestChanged?: (entry: Entry | undefined) => void
   };
@@ -135,7 +136,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       if (name !== manifest && !name.endsWith('.mgn')) {
         if (kind === 'change') return;
         const prefix = name && name + path.sep;
-        this.review?.directoryChanged(prefix);
+        this.review?.directoryChanged(prefix,kind === 'create');
         for (const input of this.executing?.stamps.keys() ?? []) {
           if (input.startsWith(prefix)) {diskInput(input); return;}
         }
@@ -162,15 +163,17 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     if (!review) return;
     try {if (!lstatSync(file,{throwIfNoEntry:false})?.isDirectory()) return;} catch { /* Verify below. */ }
     const scan = inspectInputs(this.project.root,this,{subtree:name,directory:review.watchDirectory});
-    this.observeSources(scan.then(result => result.stamps),name);
+    this.observeSources(scan.then(result => result.stamps),{subtree:name});
   }
 
   // An earlier terminal may inspect the disk during a newer operation. Use
   // the active operation's baseline, never the contents of the old result.
-  observeSources(inputs: Promise<Map<string,string>>, subtree?: string): void {
+  observeSources(inputs: Promise<Map<string,string>>, options: {subtree?: string; scan?: InputScan}): void {
+    const {subtree} = options;
     const {review,executing} = this;
     if (!review && !executing) return;
-    const compare = !subtree && review?.beginScan();
+    const remaining = options.scan?.remaining();
+    const compare = !subtree && review?.beginScan(remaining);
     const scan = inputs.then(stamps => {
       if (subtree) {
         for (const input of stamps.keys()) review?.record(input,undefined,false);
@@ -183,7 +186,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       }
       return false;
     }, error => {
-      if (!subtree && error instanceof InputsChanged) review?.interrupted(error);
+      if (!subtree && error instanceof InputsChanged) review?.interrupted(error,remaining);
       else review?.record((subtree ?? 'src') + path.sep);
       return true;
     });
