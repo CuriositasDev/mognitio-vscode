@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import {documents, InputReview, watchInputs} from './projectInputs';
 import {constants, lstatSync, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {changedPaths, currentInput, editorStamp, entryOf, inputStamp, InputsChanged, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
+import {changedPaths, currentInput, editorStamp, entryOf, inputStamp, InputsChanged, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking, type SourceRead,
   Project, relativeInput, sameRoot} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
@@ -155,12 +155,13 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   }
 
   // A folder can arrive in a single event, without any child notifications.
-  // Hold the current review or publication while inspecting only that subtree.
+  // After launch the supervisor owns discovery. A second traversal here
+  // would look like compiler access during native watch registration.
   private created(name: string, file: string): void {
-    const {review,executing} = this;
-    if (!review && !executing) return;
+    const {review} = this;
+    if (!review) return;
     try {if (!lstatSync(file,{throwIfNoEntry:false})?.isDirectory()) return;} catch { /* Verify below. */ }
-    const scan = inspectInputs(this.project.root,this,{subtree:name,directory:review?.watchDirectory});
+    const scan = inspectInputs(this.project.root,this,{subtree:name,directory:review.watchDirectory});
     this.observeSources(scan.then(result => result.stamps),name);
   }
 
@@ -190,13 +191,14 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   }
 
   // A file can be replaced after a diagnostic listing, even during the read.
-  observeRead(name: string, read: Promise<{identity: string}>): void {
+  observeRead(name: string, read: Promise<SourceRead | undefined>): void {
     const {review,executing} = this;
     if (name === manifest || (!review && !executing)) return;
     const compare = review?.beginRead(name);
-    this.trackSources(read.then(input => input.identity, () => undefined).then(value => {
+    this.trackSources(read.then(value => {
       compare?.(value);
-      return !value || (!!executing && executing.stamps.get(name) !== value);
+      return !value || value.initial !== value.after || value.after !== value.current ||
+        (!!executing && executing.stamps.get(name) !== value.initial);
     }));
   }
 
@@ -211,6 +213,8 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     this.review?.waitFor(observation);
     this.track(observation);
   }
+
+  get observeDirectory() {return this.review?.observeDirectory;}
 
   beginReview() {
     const review = this.review = new InputReview(this);

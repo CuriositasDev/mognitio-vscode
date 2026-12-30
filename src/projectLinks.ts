@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
-import {readInputFile, keyOf, listInputs, manifest, matchesInput, relativeInput} from './projectContext';
+import {readInputFile, keyOf, listInputs, manifest, matchesInput, relativeInput, type ManifestTracking, type SourceRead} from './projectContext';
 import type {ProjectState} from './projectHistory';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
@@ -102,9 +102,16 @@ export class ProjectLinks implements vscode.Disposable {
     this.loseMembership(state, 'The project manifest was removed or replaced.', 'manifest');
   }
 
-  private tracking(state: Result) {
-    return {observeManifest:this.observer(state)?.observeManifest, observeInput:this.observeInput,
-      manifestUnavailable:() => this.manifestUnavailable(state)};
+  private tracking(state: Result): ManifestTracking {
+    return {
+      observeInput:this.observeInput,
+      observeDirectory:(dir,entries) => this.observer(state)?.observeDirectory?.(dir,entries),
+      observeManifest:read => {
+        if (typeof read === 'string') this.observer(state)?.observeManifest(read);
+        else this.share(state,read,project => project.observeManifest(read));
+      },
+      manifestUnavailable:() => this.manifestUnavailable(state)
+    };
   }
 
   // A diagnostic check can start while no command owns this project.
@@ -127,18 +134,26 @@ export class ProjectLinks implements vscode.Disposable {
   }
 
   private readInput(state: Result, root: string, name: string): Promise<Input> {
-    const read = this.loadInput(state,root,name);
-    return name === manifest ? read : this.share(state,read,project => project.observeRead(name,read));
+    const tracking = this.tracking(state);
+    let evidence: SourceRead | undefined;
+    tracking.observeSource = value => {evidence = value;};
+    const read = this.loadInput(root,name,tracking);
+    if (name === manifest) return read;
+    // The final stat ends observation. Closing a descriptor may finish
+    // in a later command, but supplies no evidence about that command.
+    return this.share(state,read,project => {
+      if (!evidence) project.observeRead(name,read.then(() => evidence,() => evidence));
+    });
   }
 
-  private async loadInput(state: Result, root: string, name: string): Promise<Input> {
+  private async loadInput(root: string, name: string, tracking: ManifestTracking): Promise<Input> {
     const parts = name.split('/');
     let current = root;
     for (const part of parts.slice(0,-1)) {
       current = path.join(current,part);
       if (!(await fs.lstat(current)).isDirectory()) throw Error('Unsafe input');
     }
-    const observed = await readInputFile(path.join(root,name),name,this.tracking(state));
+    const observed = await readInputFile(path.join(root,name),name,tracking);
     if (!observed) throw Error('Changed input');
     const {identity,bytes} = observed;
     return {name,identity,hash:digest(bytes),textHash:digest(editorText(bytes))};
@@ -172,6 +187,10 @@ export class ProjectLinks implements vscode.Disposable {
     if (!known && !ancestor && source) {
       this.retire(state, 'The compiler source collection changed.'); return;
     }
+    // Do not race the supervisor's first inspection of a new directory.
+    // Navigation still validates the complete input set before opening.
+    const project = this.observer(state);
+    if (!known && !ancestor && project?.executing && !project.review) return;
     if (!state.inputs) {
       // Root and alias events can reveal membership loss before input records exist.
       if (relative === '') state.pending = (state.pending ?? Promise.resolve()).then(async () => {await this.checkProject(state);});

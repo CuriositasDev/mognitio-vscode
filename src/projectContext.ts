@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import {constants, promises as fs, lstatSync, readlinkSync, realpathSync, statSync, type BigIntStats} from 'node:fs';
+import {constants, promises as fs, lstatSync, readlinkSync, realpathSync, statSync, type BigIntStats, type Dirent} from 'node:fs';
 import type {parse as ParseToml} from 'smol-toml' with {'resolution-mode': 'import'};
 const {parse}: {parse: typeof ParseToml} = require('smol-toml');
 import {conflicts, contains} from './policy';
@@ -9,7 +9,10 @@ export const manifest = 'mognitio.toml';
 export type ManifestObserver = (text: string | Promise<string | undefined>) => void;
 // A single set of observations for saved inputs, scans and diagnostics.
 // Report the identity even if the input later fails validation or moves.
+export type SourceRead = {initial: string; after?: string; current: string; bytes: Buffer};
 export interface InputTracking {
+  observeDirectory?: (name: string, entries: Dirent[]) => void;
+  observeSource?: (read: SourceRead) => void;
   observeInput?: (key: string) => void;
   manifestUnavailable?: () => void;
 }
@@ -50,6 +53,7 @@ export async function readInputFile(file: string, name: string, tracking?: Parti
       const bytes = await read;
       const after = descriptorStamp(await fd.stat({bigint:true}),name,tracking);
       const current = inputStamp(await fs.lstat(file,{bigint:true}),tracking);
+      if (name !== manifest) tracking?.observeSource?.({initial,after,current,bytes});
       if (initial === after && after === current) return {bytes,identity:initial};
     } finally {await fd.close();}
   } catch (error) {
@@ -315,9 +319,7 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     // child directory must not hide its siblings later in the same listing.
     unvisited.delete(name);
     const removed: string[] = [];
-    if (listed) for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith('.mgn')) listed(path.join(name,entry.name),null);
-    }
+    if (!subtree) tracking?.observeDirectory?.(name,entries);
     for (const entry of entries) {
       const child = path.join(name, entry.name);
       if (entry.isDirectory()) {unvisited.add(child); continue;}
