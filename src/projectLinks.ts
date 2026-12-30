@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import {readInputFile, keyOf, listInputs, manifest, matchesInput, type ManifestObserver, relativeInput} from './projectContext';
 import * as path from 'node:path';
 import {randomBytes} from 'node:crypto';
+import {type DiskEvent, watchInputs} from './projectInputs';
 import {CompilerLocation, SourceSpan, digest, fragments, parseCompilerDiagnostics} from './projectLinkData';
 
 interface Input {name: string; identity: string; hash: string; textHash: string}
@@ -56,9 +57,7 @@ export class ProjectLinks implements vscode.Disposable {
       workspaceRoot: path.resolve(workspaceRoot ?? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root))?.uri.fsPath ?? root)};
     this.results.set(terminal, state);
     // Subscribe before the first asynchronous observation, including attachment initialization.
-    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(state.root!), '**/*'));
-    state.watchers.push(watcher, watcher.onDidChange(uri => this.diskChanged(state, uri, 'change')),
-      watcher.onDidCreate(uri => this.diskChanged(state, uri, 'create')), watcher.onDidDelete(uri => this.diskChanged(state, uri, 'delete')));
+    state.watchers = watchInputs(state.root!,state.workspaceRoot!,(name,kind) => this.diskChanged(state,name,kind));
     void this.initialize(state, stderr, inputs, new Map(launch.stamps)).catch(() => this.inputFailure(state, 'The compiler inputs could not be verified.'));
   }
 
@@ -130,21 +129,15 @@ export class ProjectLinks implements vscode.Disposable {
     }
   }
 
-  private diskChanged(state: Result, uri: vscode.Uri, kind: 'change' | 'create' | 'delete'): void {
-    if (!state.root || uri.scheme !== 'file') return;
-    const root = state.root;
-    const relative = [root, state.workspaceRoot!].map(base => path.relative(base, uri.fsPath))
-      .find(name => name === '' || name === 'mognitio.toml' || name === 'src' || name.startsWith('src/'));
-    if (relative === undefined) return;
+  private diskChanged(state: Result, relative: string, kind: DiskEvent): void {
+    if (!state.root) return;
     const known = state.inputNames.has(relative);
-    const ancestor = relative === '' || [...state.inputNames].some(name => name.startsWith(relative + '/'));
-    const source = relative.startsWith('src/') && relative.endsWith('.mgn');
-    const sourceTree = relative === 'src' || relative.startsWith('src/');
-    if (!known && !ancestor && !sourceTree) return;
+    const source = relative.endsWith('.mgn');
+    if (!known && relative === manifest) return;
     state.revision++;
-    // Deletion is evidence of lost continuity, even if a replacement has equal
-    // bytes or initialization has not finished collecting its input records.
-    if (kind === 'delete' && (known || ancestor || source)) {
+    // A whole subtree can be replaced without any event for its children.
+    const ancestor = !relative || (!known && [...state.inputNames].some(name => name.startsWith(relative + '/')));
+    if ((kind === 'delete' && (known || source)) || (kind !== 'change' && ancestor)) {
       if (relative === '') this.loseMembership(state, 'The project root or workspace alias was removed.');
       else if (relative === manifest) this.manifestUnavailable(state);
       else this.retire(state, 'The project inputs were removed or replaced.');
