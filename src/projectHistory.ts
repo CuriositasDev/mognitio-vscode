@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import {documents, InputReview} from './projectInputs';
 import {constants, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {currentInput, entryOf, inputStamp, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
+import {currentInput, editorStamp, entryOf, inputStamp, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
   Project, relativeInput, sameRoot} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
@@ -82,7 +82,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   review?: InputReview;
   disposed = false;
   executing?: {
-    stamps: Map<string,string>, changed: boolean,
+    stamps: Map<string,string>, changed: boolean, diskChanged?: () => void,
     observing?: (pending: boolean) => void,
     manifestChanged?: (entry: Entry | undefined) => void
   };
@@ -92,6 +92,12 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
               readonly lostRoot?: (project: Project, reason?: string) => void,
               private readonly entryLost?: (project: Project) => void,
               readonly observeInput?: (key: string) => void) {
+    const diskInput = (name: string, value?: string) => {
+      const active = this.executing;
+      if (!active || (value && value === active.stamps.get(name))) return;
+      active.changed = true;
+      active.diskChanged?.();
+    };
     const capture = (doc: vscode.TextDocument, edited: boolean, saved = false) => {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
@@ -116,6 +122,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
           this.observeManifest(text);
         }
       }
+      if (saved && this.executing) diskInput(name,editorStamp(project.root,name,doc.uri.fsPath,this));
     };
     this.subscriptions.push(
       vscode.workspace.onDidChangeTextDocument(e => capture(e.document, e.contentChanges.length > 0)),
@@ -128,15 +135,14 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       if (this.disposed) return;
       const name = relativeInput(project, uri.fsPath);
       if (!name) return;
-      const active = this.executing;
       const removed = kind === 'delete';
       const value = this.review ? this.review.observe(name,uri.fsPath,kind) :
         removed ? undefined : currentInput(uri.fsPath,name,this);
-      if (active && (!value || value !== active.stamps.get(name))) active.changed = true;
       if (name === manifest) {
         if (removed) this.forgetEntry();
         this.disk();
       }
+      diskInput(name,value);
     };
     this.subscriptions.push(watcher, watcher.onDidChange(u => event(u,'change')),
       watcher.onDidCreate(u => event(u,'create')), watcher.onDidDelete(u => event(u,'delete')));

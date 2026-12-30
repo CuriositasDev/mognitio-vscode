@@ -35,7 +35,7 @@ export class InputReview {
   private readonly affected = new Map<string,boolean>();
   private moved?: string;
   private stamps?: Map<string,string>;
-  private initialDrafts = new Map<string,string | undefined>();
+  private initialStamps = new Map<string,string | undefined>();
   private pending = new Set<Promise<string | undefined>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
@@ -70,8 +70,8 @@ export class InputReview {
       if (doc.isClosed) this.drafts.delete(doc);
     } else if (doc.isDirty && !doc.isClosed) {
       this.drafts.set(doc,name);
-      if (!this.stamps && name && !this.initialDrafts.has(name)) {
-        this.initialDrafts.set(name,currentInput(doc.uri.fsPath,name,this.tracking));
+      if (!this.stamps && name && !this.initialStamps.has(name)) {
+        this.initialStamps.set(name,currentInput(doc.uri.fsPath,name,this.tracking));
       }
     }
   }
@@ -101,7 +101,14 @@ export class InputReview {
     for (const name of changedPaths(before,current)) this.record(name,before.has(name) ? current.get(name) : undefined);
   }
 
-  interrupted({paths,directory}: InputsChanged): void {
+  interrupted({paths,directory,partial}: InputsChanged): void {
+    // Only compare files the interrupted scan actually reached. Before
+    // the first complete scan, retain the earliest stamp for each input.
+    for (const [name,value] of partial ?? []) {
+      if (this.stamps) this.record(name,value);
+      else if (!this.initialStamps.has(name)) this.initialStamps.set(name,value);
+      else if (this.initialStamps.get(name) !== value) this.record(name,value);
+    }
     for (const name of paths) this.record(name);
     if (!directory) return;
     // Use the last complete scan for a missing subtree. During the first
@@ -127,7 +134,7 @@ export class InputReview {
     // A scan can already include a creation or omit a deletion. Until a
     // baseline exists, the first event establishes prior membership.
     if (this.stamps) existed = this.stamps.has(name);
-    else if (this.initialDrafts.has(name)) existed = this.initialDrafts.get(name) !== undefined;
+    else if (this.initialStamps.has(name)) existed = this.initialStamps.get(name) !== undefined;
     this.changes.set(name,{existed,stamp:value});
   }
   saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {
@@ -140,7 +147,7 @@ export class InputReview {
       if (generation !== this.generation) return;
       // A verified save may advance a stamp, but only a fresh confirmation
       // can admit a new input, even if it disappears before the next scan.
-      const existing = this.stamps ? this.stamps.has(name) : this.initialDrafts.get(name) !== undefined;
+      const existing = this.stamps ? this.stamps.has(name) : this.initialStamps.get(name) !== undefined;
       if (!value || !existing) {this.record(name); return;}
       if (this.changes.get(name)?.stamp === value) this.changes.delete(name);
       this.stamps?.set(name,value);
@@ -168,10 +175,10 @@ export class InputReview {
   }
   reset(current: Map<string,string>): boolean {
     const next = new Map(current);
-    // The initial scan may straddle Auto Save. Only an existing draft can
-    // transition from its selection stamp to a verified editor write.
+    // Compare drafts and partial scans with the first complete listing.
+    // Allow a verified editor save of an existing input across the scan.
     if (!this.stamps) {
-      for (const [name,before] of this.initialDrafts) {
+      for (const [name,before] of this.initialStamps) {
         const after = this.proofs.get(name)?.value;
         const seen = current.get(name);
         if (seen !== before && (!after || seen !== after)) this.record(name);
@@ -184,7 +191,7 @@ export class InputReview {
     for (const [name,{existed}] of this.changes) {
       if (!this.affected.has(name)) this.affected.set(name,existed);
     }
-    this.initialDrafts.clear();
+    this.initialStamps.clear();
     this.generation++;
     this.proofs.clear();
     this.stamps = next;

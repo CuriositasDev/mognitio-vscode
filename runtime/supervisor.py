@@ -36,6 +36,10 @@ class InputsChanged(ValueError):
         self.paths = paths
 
 
+class InputScanLimit(ValueError):
+    pass
+
+
 class ManifestUnavailable(ValueError):
     pass
 
@@ -580,13 +584,12 @@ class Supervisor:
                         pass
                     pipe.close()
 
-    def input_names(self):
-        actual = {'mognitio.toml'}
+    def collect_sources(self, actual):
         source = os.path.join(self.root, 'src')
         try:
             directory = os.lstat(source)
         except FileNotFoundError:
-            return actual
+            return
         if not stat.S_ISDIR(directory.st_mode):
             raise ValueError('Unsafe source directory.')
 
@@ -599,29 +602,36 @@ class Supervisor:
             for name in files:
                 if name.endswith('.mgn'):
                     actual.add(os.path.relpath(os.path.join(parent, name), self.root))
-        return actual
 
-    def check_inputs(self, inputs):
+    def check_inputs(self, inputs, baseline=None):
         expected = set(inputs)
         changed = set()
         for _ in range(MAX_INPUT_SCANS):
             self.check_root()
             self.check_entry(self.expected_entry)
+            actual = {'mognitio.toml'}
             try:
-                actual = self.input_names()
+                self.collect_sources(actual)
                 break
             except FileNotFoundError as error:
-                # A directory disappeared between parent and child scans.
-                # Remember affected inputs even if the path comes back.
+                # A partial walk proves additions, not the absence of files
+                # we have not reached. Keep those additions across retries.
+                changed.update(actual - expected)
                 if not error.filename:
                     raise
                 prefix = os.path.relpath(error.filename, self.root) + os.sep
                 changed.update(name for name in expected if name.startswith(prefix))
         else:
-            raise ValueError('The source tree keeps changing. Retry the command.')
+            raise InputScanLimit('The source tree keeps changing. Retry the command.')
         changed.update(expected ^ actual)
         if changed:
             raise InputsChanged('The project input set changed.', sorted(changed))
+
+        def stamp(item):
+            return (item.st_dev, item.st_ino, item.st_mode, item.st_nlink,
+                    item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+
+        observed = {}
         for name, raw in inputs.items():
             if os.path.isabs(name) or '..' in name.split('/'):
                 raise ValueError('Invalid input snapshot path.')
@@ -635,9 +645,13 @@ class Supervisor:
                 self.check_descriptor(name, after)
                 current = os.lstat(filename)
                 self.require_input(current)
-            stamp = lambda item: (item.st_dev,item.st_ino,item.st_mode,item.st_nlink,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
-            if stamp(before) != stamp(after) or stamp(after) != stamp(current) or content != raw:
+            # Equal final bytes cannot rule out an intervening save while
+            # the compiler was reading. Reuse the metadata we already checked.
+            observed[name] = stamp(current)
+            if (stamp(before) != observed[name] or stamp(after) != observed[name] or content != raw
+                    or (baseline is not None and observed[name] != baseline[name])):
                 raise InputsChanged('The project inputs changed.', [name])
+        return observed
 
     def checkpoint(self, kind):
         self.poll_control(0, lambda _: None)
@@ -699,7 +713,9 @@ class Supervisor:
         # Lost project identity, unsafe paths and I/O errors stay failures.
         changed_paths = []
         try:
-            self.check_inputs(inputs)
+            launch_stamps = self.check_inputs(inputs)
+        except InputScanLimit as error:
+            return {'status': 'cancelled', 'error': str(error), 'outputComplete': True}
         except InputsChanged as change:
             changed_paths = change.paths
         generated = os.path.join(self.toolchain.private_directory, 'build-output')
@@ -783,7 +799,7 @@ class Supervisor:
                         result.update(status='cancelled', error=self.cancel_reason)
                         return result
                     self.target.revalidate(self.publication_folders, self.may_write)
-                    self.check_inputs(inputs)
+                    self.check_inputs(inputs, launch_stamps)
                     if not self.checkpoint('commit'):
                         self.cancelled = True
                     else:
@@ -795,6 +811,8 @@ class Supervisor:
                     result['status'] = 'cancelled'
                     if self.cancel_reason:
                         result['error'] = self.cancel_reason
+            except InputScanLimit as error:
+                result.update(status='cancelled', error=str(error))
             except InputsChanged:
                 # The CLI already ran. Stop before publication without retrying
                 # the command or retiring the previous, untouched artifact.
