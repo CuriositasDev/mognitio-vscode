@@ -58,7 +58,7 @@ export function missing(e: unknown): boolean {return (e as NodeJS.ErrnoException
 
 // Only the workspace roots and their immediate src entries are inspected
 // synchronously. A folder event alone cannot detect a retargeted alias.
-function resolveFolder(folder: string): Project | undefined {
+export function resolveFolder(folder: string): Project | undefined {
   try {
     const root = realpathSync.native(folder);
     const key = keyOf(statSync(root,{bigint:true}));
@@ -73,22 +73,19 @@ function resolveFolder(folder: string): Project | undefined {
   } catch {return undefined;}
 }
 
-export async function discover(folders: string[]) {
+export async function discover(folders: string[], inspect = resolveFolder) {
   const problems: string[] = [];
-  const observed = folders.map(resolveFolder);
+  const observed = folders.map(inspect);
   const roots: Project[] = [];
   for (const [i, root] of observed.entries()) {
     if (root) roots.push(root);
     else problems.push('Cannot resolve ' + folders[i]);
   }
-  const current = (lost: (project: Project) => void) => {
+  const current = () => {
     let stable = true;
     for (const [i, prior] of observed.entries()) {
-      const now = resolveFolder(folders[i]);
-      if (prior?.root !== now?.root || prior?.key !== now?.key) {
-        if (prior) lost(prior);
-        stable = false;
-      }
+      const now = inspect(folders[i]);
+      if (prior?.root !== now?.root || prior?.key !== now?.key) stable = false;
       if (prior?.source !== now?.source || prior?.sourceKey !== now?.sourceKey) stable = false;
     }
     return stable;
@@ -103,7 +100,9 @@ export async function discover(folders: string[]) {
       projects.push(p);
     } catch {problems.push('Missing or unsafe mognitio.toml in ' + p.folder);}
   }
-  return {projects, problems, current};
+  const overlap = (selected: Project) => roots.find(other => other.folder !== selected.folder &&
+    conflicts([selected.source,other.source]).size > 0);
+  return {projects, problems, current, overlap};
 }
 
 export async function listInputs(root: string): Promise<Map<string,string>> {

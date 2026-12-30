@@ -86,6 +86,7 @@ class Supervisor:
         self.finished = False
         self.executed = False
         self.publication_folders = None
+        self.protection_pending = False
         self.observation_pending = False
         self.cancel_reason = None
         self.expected_entry = None
@@ -243,6 +244,7 @@ class Supervisor:
                     self.publication_folders = list(folders)
                     if self.target is not None:
                         self.target.protect(self.root, added, folders)
+                        self.protection_pending = True
                 except Exception as error:
                     self.cancelled = True
                     self.cancel_reason = 'The protected area changed or could not be verified: ' + str(error)
@@ -253,6 +255,8 @@ class Supervisor:
                 self.response(seq, error='Unexpected operation checkpoint.')
             else:
                 self.approved = data.get('allowed') is True
+                if not self.approved and kind != 'launch' and data.get('error'):
+                    self.cancel_reason = self.cancel_reason or data['error']
                 if kind in ('stage', 'publication'):
                     self.publication_folders = data.get('workspaceFolders')
                 self.gate = None
@@ -326,15 +330,15 @@ class Supervisor:
             self.expected_entry = dict(data['expectedEntry'])
         if data.get('output'):
             output = data['output']
-            if self.target is None:
-                self.target = OutputTarget(output['path'], data['workspaceFolders'],
-                    [os.path.join(self.root, name) for name in data.get('inputs', {})], output.get('previous'))
-            elif self.target.describe()['path'] != output['path']:
-                if self.executed:
+            # Comparing a selection must not resolve or revalidate the old
+            # destination. It may no longer exist or be available for creation.
+            if self.target is None or str(self.target.path) != output['path'] or self.target.previous != output.get('previous'):
+                if self.target is not None and self.executed:
                     raise ValueError('The selected output changed during execution.')
                 replacement = OutputTarget(output['path'], data['workspaceFolders'],
                     [os.path.join(self.root, name) for name in data.get('inputs', {})], output.get('previous'))
-                self.target.close()
+                if self.target is not None:
+                    self.target.close()
                 self.target = replacement
             self.target.revalidate(data['workspaceFolders'])
 
@@ -539,6 +543,7 @@ class Supervisor:
     def may_write(self):
         # Check for revocation after the filesystem checks, just before
         # creating the staging directory or renaming the completed artifact.
+        problem = None
         while not self.cancelled:
             sequence = self.sequence
             self.poll_control(0, lambda _: None)
@@ -546,7 +551,20 @@ class Supervisor:
                 # Wait for complete frames and queued manifest observations.
                 self.poll_control(0.02, lambda _: None)
             elif self.sequence == sequence:
-                break
+                if not self.protection_pending:
+                    if problem:
+                        self.cancelled = True
+                        self.cancel_reason = problem
+                    break
+                # Validate the latest complete set once the pipe is drained.
+                # Poll again before committing a failure, since an alias may
+                # have disappeared while the check itself was running.
+                self.protection_pending = False
+                try:
+                    self.target.revalidate(self.publication_folders)
+                    problem = None
+                except Exception as error:
+                    problem = 'The protected area changed or could not be verified: ' + str(error)
         return not self.cancelled
 
     def execute(self, data):

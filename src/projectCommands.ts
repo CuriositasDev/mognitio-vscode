@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import {randomUUID} from 'node:crypto';
 import {constants, promises as fs} from 'node:fs';
 import {unsupportedEnvironment} from './policy';
-import {discover, keyOf, listInputs, Project, sameInputs, ubuntu} from './projectContext';
+import {discover, keyOf, listInputs, Project, resolveFolder, sameInputs, ubuntu} from './projectContext';
 import {documents, InputReview, ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {argumentsForRun, confirmCommand, destination, Destination, folders, LanguageServer, selectProject, titleOf} from './projectPrompts';
@@ -31,6 +31,9 @@ type Task = {
 };
 
 export class ProjectCommands {
+  // Keep the last observed root for each open folder, even when only a
+  // diagnostic terminal remains and the heavier ProjectState was released.
+  private roots = new Map<string,Project>();
   private states = new Map<string,ProjectState>();
   private active = new Map<string,Task>();
   private links?: ProjectLinks;
@@ -50,14 +53,30 @@ export class ProjectCommands {
       } catch {task.cancel();}
     }
     for (const removed of event.removed) {
-      for (const task of this.active.values()) if (task.project.folder === removed.uri.fsPath) task.cancel();
-      for (const state of this.states.values()) if (state.project.folder === removed.uri.fsPath) this.drop(state);
+      const prior = this.roots.get(removed.uri.fsPath);
+      if (prior) this.lostRoot(prior);
     }
   }
+
+  // Reconcile every observation before filtering candidates or showing the
+  // picker. Closing a picker cannot undo an identity change it has observed.
+  private inspectFolder = (folder: string): Project | undefined => {
+    const prior = this.roots.get(folder);
+    const current = resolveFolder(folder);
+    if (prior) {
+      if (current?.key !== prior.key || current.root !== prior.root) this.lostRoot(prior);
+      else if (current.source === prior.source && current.sourceKey === prior.sourceKey) return prior;
+    }
+    if (current) this.roots.set(folder,current);
+    return current;
+  };
+
   // Root evidence from any component ends the same membership. Never
   // revoke a newer project that happens to reuse an old display path.
   private lostRoot = ({root,folder,key}: Pick<Project,'root'|'folder'|'key'>): void => {
     const matches = (p: Project) => p.folder === folder && p.root === root;
+    const prior = this.roots.get(folder);
+    if (prior?.key === key && matches(prior)) this.roots.delete(folder);
     const task = this.active.get(key);
     if (task && matches(task.project)) task.cancel();
     const state = this.states.get(key);
@@ -74,6 +93,7 @@ export class ProjectCommands {
     this.revoke();
   }
   private revoke(): void {
+    this.roots.clear();
     this.links?.invalidateAll();
     for (const task of this.active.values()) task.cancel();
     for (const state of this.states.values()) this.drop(state);
@@ -93,8 +113,10 @@ export class ProjectCommands {
       if (!await ubuntu()) throw new Error('Project commands require Ubuntu 24.04 or 26.04.');
       checkEnvironment();
       const membership = this.workspaceGeneration;
-      const project = await selectProject(command);
-      if (this.closed || this.workspaceGeneration !== membership) throw new Error('Workspace changed. Select the project again.');
+      const project = await selectProject(command,this.inspectFolder);
+      if (this.closed || this.workspaceGeneration !== membership || this.roots.get(project.folder) !== project) {
+        throw new Error('Workspace changed. Select the project again.');
+      }
       checkEnvironment();
       const occupied = this.active.get(project.key);
       if (occupied) {
@@ -183,17 +205,20 @@ export class ProjectCommands {
         guard();
         const membership = this.workspaceGeneration;
         checkLocation(state);
-        const now = await discover(folders());
+        const now = await discover(folders(),this.inspectFolder);
         checkLocation(state);
         guard();
         if (membership !== this.workspaceGeneration) continue;
         if (!now.projects.some(p => p.key === key && p.root === root && p.folder === folder && p.source === project.source)) {
           this.drop(state);
-          throw new Error('The selected project changed or its sources overlap another project.');
+          const other = now.overlap(project);
+          if (other) throw new Error('The selected source root ' + project.source + ' overlaps ' +
+            other.source + ' in workspace folder ' + other.folder + '.');
+          throw new Error('The selected project changed. Select the project again.');
         }
         await state.refresh();
         guard();
-        const current = () => membership === this.workspaceGeneration && !state.observing && now.current(this.lostRoot);
+        const current = () => membership === this.workspaceGeneration && !state.observing && now.current();
         if (current()) return current;
       }
     };

@@ -440,14 +440,14 @@ class OutputTarget:
         while True:
             checked = self.folders
             try:
-                return self._check_destination()
+                return self._check_destination(checked)
             except ArtifactsError:
                 # A removed alias might already be dangling. Retry the entire
                 # check only if the host supplied a different protection set.
                 if not refresh or not refresh() or checked == self.folders:
                     raise
 
-    def _check_destination(self):
+    def _check_destination(self, folders):
         try:
             resolved = self.path.parent.resolve(strict=True)
             if (resolved != self.parent_real or _id(resolved.stat()) != self.parent or
@@ -455,7 +455,7 @@ class OutputTarget:
                 raise ArtifactsError("Output parent changed; select the destination again")
             output_real = self.parent_real / self.path.name
             ancestors = {_id_key(directory.stat()) for directory in output_real.parents}
-            for folder in self.folders:
+            for folder in folders:
                 root = _absolute(folder)
                 source = root / "src"
                 if source.exists() and _id_key(source.stat()) in ancestors:
@@ -481,15 +481,17 @@ class OutputTarget:
         return {"path": str(self.path), "parent": self.parent, "existing": self.revalidate()}
 
     def protect(self, project, added, folders):
-        # Replace the complete set before resolving any removed aliases.
         self.folders = list(folders)
-        # Resolve each new source root even when its manifest is not usable.
+        if not added:
+            return
+        # Check every addition, even if a later frame removes it. Other
+        # members may already have been removed by a queued update.
         selected = _resolved(Path(project) / "src")
         for folder in added:
             source = _resolved(_absolute(folder) / "src")
             if _inside(selected, source) or _inside(source, selected):
-                raise ArtifactsError("The project's sources overlap another project")
-        self.revalidate()
+                raise ArtifactsError(f"Source root {selected} overlaps {source} in workspace folder {folder}")
+        self._check_destination(added)
 
     def stage(self, generated_path, workspace_folders=None, may_stage=None):
         if workspace_folders is not None:

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
+import {createHash} from 'node:crypto';
 import {constants, promises as fs, lstatSync} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
 import {entryOf, keyOf, manifest, Project, relativeInput, sameInputs, stamp, type Entry} from './projectContext';
@@ -67,6 +68,24 @@ export class Candidates {
   }
 }
 
+/** Bind an editor snapshot to one stable, regular UTF-8 input, including UTF-8 BOM. */
+export async function verifiedSave(file: string, text: string): Promise<string | undefined> {
+  if (typeof text !== 'string') return;
+  try {
+    const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await fd.stat({bigint:true});
+      if (!before.isFile() || before.nlink !== 1n) return;
+      const bytes = await fd.readFile();
+      const after = await fd.stat({bigint:true}), current = await fs.lstat(file,{bigint:true});
+      if (!current.isFile() || current.nlink !== 1n || stamp(before) !== stamp(after) || stamp(before) !== stamp(current)) return;
+      const decoded = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+      if (decoded !== text) return;
+      return stamp(current);
+    } finally {await fd.close();}
+  } catch {return undefined;}
+}
+
 // Keep disk evidence from project selection through the launch decision.
 // Watcher and editor save events can arrive in either order. A save accounts
 // for one exact file stamp, never for a later write to the same path.
@@ -74,6 +93,9 @@ export class InputReview {
   private changes = new Map<string,string | undefined>();
   private multiple = false;
   private stamps?: Map<string,string>;
+  private pending = new Set<Promise<string | undefined>>();
+  private proofs = new Map<string,{file: string; text: string; value: string}>();
+  private generation = 0;
 
   private identity(file: string): string | undefined {
     try {return stamp(lstatSync(file,{bigint:true}));} catch {return undefined;}
@@ -84,18 +106,42 @@ export class InputReview {
     if (this.changes.has(name) && this.changes.get(name) !== value) this.multiple = true;
     this.changes.set(name,value);
   }
-  saved(name: string, file: string): void {
-    const value = this.identity(file);
-    if (!value) return;
-    if (this.changes.get(name) === value) this.changes.delete(name);
-    this.stamps?.set(name,value);
+  saved(name: string, file: string, text?: string): Promise<string | undefined> {
+    if (text === undefined) {
+      this.multiple = true;
+      return Promise.resolve(undefined);
+    }
+    const generation = this.generation;
+    const operation = verifiedSave(file,text).then(value => {
+      if (generation !== this.generation) return;
+      if (!value) {this.multiple = true; return;}
+      if (this.changes.get(name) === value) this.changes.delete(name);
+      this.stamps?.set(name,value);
+      this.proofs.set(name,{file,text:createHash('sha256').update(text,'utf16le').digest('hex'),value});
+      return value;
+    });
+    this.pending.add(operation);
+    void operation.then(() => this.pending.delete(operation), () => this.pending.delete(operation));
+    return operation;
   }
-  get changed(): boolean {return this.multiple || this.changes.size > 0;}
+  async account(name: string, file: string, text: string, expected: string): Promise<string | undefined> {
+    await this.settled();
+    const proof = this.proofs.get(name);
+    if (proof?.file === file && proof.value === expected &&
+        proof.text === createHash('sha256').update(text,'utf16le').digest('hex')) return proof.value;
+    return this.saved(name,file,text);
+  }
+  async settled(): Promise<void> {
+    while (this.pending.size) await Promise.all([...this.pending]);
+  }
+  get changed(): boolean {return this.pending.size > 0 || this.multiple || this.changes.size > 0;}
   matches(current: Map<string,string>): boolean {
     return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
   }
   reset(current: Map<string,string>): boolean {
     const changed = !this.matches(current);
+    this.generation++;
+    this.proofs.clear();
     this.stamps = new Map(current);
     this.changes.clear();
     this.multiple = false;
@@ -126,9 +172,11 @@ export class ProjectState implements vscode.Disposable {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
       if (!name) return;
-      if (saved) {
-        this.saved?.add(name);
-        this.review?.saved(name,doc.uri.fsPath);
+      if (saved) this.saved?.add(name);
+      if (saved && this.review) {
+        let text: string | undefined;
+        try {text = doc.getText();} catch { /* A missing editor snapshot cannot account for a save. */ }
+        void this.review.saved(name,doc.uri.fsPath,text);
       }
       if (edited) {
         this.revision++;
