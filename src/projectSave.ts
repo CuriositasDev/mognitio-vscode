@@ -166,6 +166,7 @@ class SaveBatch {
         }
         if (valid && !valid()) continue;
         const grant = await validate(false);
+        await state.review?.settled();
         guard();
         if (!inputs.current((name,value) => state.review?.record(name,value)) ||
             items.some(i => !i.doc.isDirty && !accounted.has(i.name))) continue;
@@ -262,6 +263,7 @@ export async function prepareInputs(state: ProjectState, guard: () => void,
         continue;
       }
       const inputs = await snapshot(root,latest,state);
+      await state.review?.settled();
       guard();
       if (state.revision !== revision || dirtyInputs(state).length) {changed = true; continue;}
       if (state.review?.changed) {changed = true; continue;}

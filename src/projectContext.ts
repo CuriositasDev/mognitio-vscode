@@ -275,7 +275,8 @@ export async function listInputs(root: string, tracking?: InputTracking): Promis
 }
 
 export async function inspectInputs(root: string, tracking?: InputTracking, options: {
-  subtree?: string; directory?: (dir: string, name: string) => void; listed?: (name: string, value: string) => void;
+  subtree?: string; directory?: (dir: string, name: string, key: string) => void;
+  listed?: (name: string, value: string | null) => void;
 } = {}) {
   const {subtree,directory,listed} = options;
   const stamps = new Map<string,string>();
@@ -284,12 +285,12 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     const file = path.join(root, name);
     const st = await fs.lstat(file, {bigint:true});
     tracking?.observeInput?.(keyOf(st));
+    const value = stamp(st);
+    listed?.(name,value);
     if (!st.isFile() || st.nlink !== 1n || await fs.realpath(file) !== file) {
       throw new Error('Unsafe project input: ' + file + '. Use regular files without links.');
     }
-    const value = stamp(st);
     stamps.set(name,value);
-    listed?.(name,value);
   };
   const children = async (name: string) => {
     const dir = path.join(root, name);
@@ -297,7 +298,7 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     directories.set(name,st && stamp(st));
     if (!st) return [];
     if (!st.isDirectory() || await fs.realpath(dir) !== dir) throw new Error('Unsafe source directory: ' + dir);
-    directory?.(dir,name);
+    directory?.(dir,name,keyOf(st));
     return fs.readdir(dir,{withFileTypes:true});
   };
   const unvisited = new Set([subtree ?? 'src']);
@@ -314,6 +315,9 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     // child directory must not hide its siblings later in the same listing.
     unvisited.delete(name);
     const removed: string[] = [];
+    if (listed) for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith('.mgn')) listed(path.join(name,entry.name),null);
+    }
     for (const entry of entries) {
       const child = path.join(name, entry.name);
       if (entry.isDirectory()) {unvisited.add(child); continue;}

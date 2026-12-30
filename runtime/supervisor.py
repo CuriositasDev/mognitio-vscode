@@ -25,7 +25,7 @@ MAX_FRAME = 32 * 1024 * 1024
 CAPTURE = 1024 * 1024
 MAX_INPUT_SCANS = 4
 INOTIFY_EVENT = struct.Struct('iIII')
-IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x40, 0x80, 0x100, 0x200
+IN_MODIFY, IN_OPEN, IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x02, 0x20, 0x40, 0x80, 0x100, 0x200
 IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED = 0x400, 0x800, 0x8000
 IN_ONLYDIR, IN_DONT_FOLLOW, IN_ISDIR = 0x01000000, 0x02000000, 0x40000000
 
@@ -106,7 +106,8 @@ class SourceWatch:
         self.root = root
         self.libc = libc
         self.selector = selector
-        self.paths = {}
+        self.paths = {}  # watch descriptor -> (project-relative directory, present at launch)
+        self.manifest_replaced = False
         self.changed = set()
         self.error = None
         fd = self.libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -132,10 +133,10 @@ class SourceWatch:
         if self.error:
             return
         fd = self.stream.fileno()
-        mask = IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR | IN_DONT_FOLLOW
-        # Moving a pre-existing subtree can silently remove known inputs.
-        # A newly watched subtree has no approved inputs of its own.
-        if initial:
+        mask = IN_MODIFY | IN_OPEN | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR | IN_DONT_FOLLOW
+        if not initial:
+            before = os.lstat(path)
+        else:
             mask |= IN_DELETE_SELF | IN_MOVE_SELF
         wd = self.libc.inotify_add_watch(fd, os.fsencode(path), mask)
         if wd < 0:
@@ -144,49 +145,94 @@ class SourceWatch:
                 raise error
             self.error = error
             return
-        self.paths[wd] = os.path.relpath(path, self.root)
+        relative = os.path.relpath(path, self.root)
+        self.paths[wd] = relative, initial
+        if not initial:
+            # A file may have come and gone during registration. An empty
+            # listing cannot recover the contents of an unstable directory.
+            after = os.lstat(path)
+            if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+                self.changed.add(relative + os.sep)
+
+    def detach(self, relative):
+        # A watch follows a moved inode. Ignore queued descendant events as
+        # soon as the parent reports that this subtree left its old path.
+        for wd, (path, initial) in list(self.paths.items()):
+            if path == relative or path.startswith(relative + os.sep):
+                if initial:
+                    self.changed.add(relative + os.sep)
+                self.paths.pop(wd)
+                self.libc.inotify_rm_watch(self.stream.fileno(), wd)
 
     def poll(self):
         # Process arrivals while the CLI runs. A directory reported as empty
         # can acquire and lose inputs before the next command checkpoint.
+        pending = set()
         try:
-            while self.stream and (events := self.stream.read(65536)):
-                self.observe(events)
+            while self.stream:
+                events = self.stream.read(65536)
+                if events:
+                    self.observe(events, pending)
+                elif pending:
+                    # Drain earlier opens before our own enumeration opens the directory.
+                    for relative in pending:
+                        try:
+                            collect_sources(self.root, self.changed, set(), self, relative)
+                        except (ValueError, OSError):
+                            self.changed.add(relative + os.sep)
+                    pending.clear()
+                else:
+                    break
                 # A positive observation is final for this launch. Do not
                 # accumulate paths for the lifetime of a long-running program.
-                if self.changed or self.error:
+                if self.error or self.manifest_replaced or (self.changed and self.changed != {'mognitio.toml'}):
                     self.close()
         except OSError as error:
             self.error = error
             self.close()
         return self.changed
 
-    def observe(self, events):
+    def observe(self, events, pending):
         offset = 0
         while offset < len(events):
             wd, mask, _, size = INOTIFY_EVENT.unpack_from(events, offset)
             offset += INOTIFY_EVENT.size
             name = os.fsdecode(events[offset:offset + size].rstrip(b'\0'))
             offset += size
+            if wd == -1:  # Queue overflow
+                self.changed.add('src' + os.sep)
+                continue
             if mask & IN_IGNORED:
                 self.paths.pop(wd, None)
                 continue
-            parent = self.paths.get(wd, 'src')
-            if not name:  # Self moves, deletions and queue overflow.
+            parent, _ = self.paths.get(wd, (None, None))
+            if parent is None or (mask & IN_OPEN and not (name and pending and mask & IN_ISDIR)):
+                continue
+            if not name:
                 self.changed.add(parent + os.sep)
                 continue
-            if parent == '.' and name != 'src':
+            if parent == '.' and name not in ('src', 'mognitio.toml'):
                 continue
             relative = name if parent == '.' else os.path.join(parent, name)
             if mask & IN_ISDIR:
-                if mask & IN_MOVED_TO:
+                if mask & IN_OPEN:
+                    # The CLI enumerates each source directory. If it could have
+                    # visited this one before subscription, its inputs are unknown.
+                    if relative in pending:
+                        self.changed.add(relative + os.sep)
+                elif mask & (IN_DELETE | IN_MOVED_FROM):
+                    self.detach(relative)
+                elif mask & IN_MOVED_TO:
                     self.changed.add(relative + os.sep)
                 elif mask & IN_CREATE:
                     try:
-                        collect_sources(self.root, self.changed, set(), self, relative)
-                    except (ValueError, OSError):
+                        self.watch(os.path.join(self.root, relative), False)
+                        pending.add(relative)
+                    except OSError:
                         self.changed.add(relative + os.sep)
-            elif name.endswith('.mgn'):
+            elif name.endswith('.mgn') or relative == 'mognitio.toml':
+                if relative == 'mognitio.toml' and not mask & IN_MODIFY:
+                    self.manifest_replaced = True
                 self.changed.add(relative)
 
 
@@ -206,8 +252,8 @@ def collect_sources(root, actual, unvisited, monitor=None, subtree=None):
     def walk_error(error):
         raise error
 
-    if monitor:
-        monitor.watch(source, not subtree)
+    if monitor and not subtree:
+        monitor.watch(source, True)
     for parent, directories, files in os.walk(source, onerror=walk_error, followlinks=False):
         if any(os.path.islink(os.path.join(parent, name)) for name in directories + files):
             raise ValueError('Source links are not supported.')
@@ -519,7 +565,9 @@ class Supervisor:
         if expected is None:
             return
         with self.open_input('mognitio.toml') as (stream, _):
-            self.compare_entry(stream.read(), expected)
+            raw = stream.read()
+            self.compare_entry(raw, expected)
+            return raw
 
     def compare_entry(self, raw, expected):
         project = tomllib.loads(raw.decode('utf-8'))['project']
@@ -784,7 +832,7 @@ class Supervisor:
         self.poll_control(0, lambda _: None)
         return self.approved and not self.cancelled
 
-    def may_write(self):
+    def may_write(self, verified_manifest=None):
         # Check for revocation after the filesystem checks, just before
         # creating the staging directory or renaming the completed artifact.
         while not self.cancelled:
@@ -803,9 +851,20 @@ class Supervisor:
                         continue
                 self.cancelled = True
                 self.cancel_reason = self.cancel_reason or 'The protected area changed or could not be verified: ' + str(error)
-        if not self.cancelled and (self.source_events.poll() or self.source_events.error):
+        if self.cancelled:
+            return False
+        monitor = self.source_events
+        changes = monitor.poll()
+        if 'mognitio.toml' in changes:
+            current = self.check_entry(self.expected_entry)
+            # After the final input comparison the compiler has already
+            # finished. An in-place edit restored byte for byte is harmless.
+            if verified_manifest is not None and current == verified_manifest and not monitor.manifest_replaced:
+                monitor.changed.discard('mognitio.toml')
+                changes = monitor.poll()
+        if changes or monitor.error:
             raise InputsChanged('Source tree changed.', [])
-        return not self.cancelled
+        return True
 
     def execute(self, data):
         command = data['command']
@@ -854,6 +913,8 @@ class Supervisor:
         approved = self.checkpoint('launch')
         self.check_cancelled()
         changed_paths.extend(monitor.poll())
+        if 'mognitio.toml' in monitor.changed:
+            self.check_entry(self.expected_entry)
         if monitor.error and command == 'build':
             return {'status': 'cancelled', 'error': str(monitor.error), 'outputComplete': True}
         if not approved or changed_paths:
@@ -931,7 +992,7 @@ class Supervisor:
                     if not self.checkpoint('commit'):
                         self.cancelled = True
                     else:
-                        artifact = self.target.publish(self.may_write)
+                        artifact = self.target.publish(lambda: self.may_write(inputs['mognitio.toml']))
                         if artifact is not None:
                             result['artifact'] = artifact
                             self.send({'type': 'published', 'artifact': result['artifact']})

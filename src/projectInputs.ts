@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
-import {watch, type FSWatcher} from 'node:fs';
-import {changedPaths, currentInput, editorStamp, type InputsChanged, manifest, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
+import {lstatSync, realpathSync, watch, type FSWatcher} from 'node:fs';
+import {changedPaths, currentInput, editorStamp, InputsChanged, keyOf, manifest, type ManifestTracking, type Project, readInputFile, relativeInput, sameInputs} from './projectContext';
 
 export type DiskEvent = 'change' | 'create' | 'delete';
 type Listener = (name: string, kind: DiskEvent, file: string) => void;
@@ -76,7 +76,8 @@ export class InputReview {
   private readonly affected = new Map<string,boolean>();
   private moved?: string;
   private stamps?: Map<string,string>;
-  private initialStamps = new Map<string,string | undefined>();
+  // null means listed but not yet statted. undefined is a missing draft.
+  private initialStamps = new Map<string,string | null | undefined>();
   private initialScans: InputsChanged[] = [];
   private initialDirectories = new Set<string>();
   private pending = new Set<Promise<unknown>>();
@@ -92,19 +93,30 @@ export class InputReview {
 
   // A folder event can overtake the end of the initial walk. Preserve the
   // first observation of each input even while siblings are still being read.
-  readonly listed = (name: string, value: string): void => {
-    if (!this.initialStamps.has(name) && !this.initialScans.some(scan => scan.absent(name))) {
-      this.initialStamps.set(name,value);
-    }
+  readonly listed = (name: string, value: string | null): void => {
+    if (this.initialStamps.has(name) && this.initialStamps.get(name) !== null) return;
+    if (!this.initialScans.some(scan => scan.absent(name))) this.initialStamps.set(name,value);
   };
+
+  read(name: string, value?: string): void {
+    if (!value || this.stamps) {this.record(name,value); return;}
+    this.listed(name,value);
+    if (this.initialStamps.get(name) !== value) this.record(name,value);
+  }
 
   // VS Code may report only the parent. Watch newly seen directories before
   // reading them, until the supervisor takes over or the review ends.
-  readonly watchDirectory = (dir: string, name: string): void => {
+  readonly watchDirectory = (dir: string, name: string, key: string): void => {
     if (!this.directories) return;
     this.directories.get(dir)?.close();
     const watcher = watch(dir,{persistent:false},(event,child) => {
       if (this.directories?.get(dir) !== watcher) return;
+      // Linux watches follow the inode when its directory leaves the project.
+      try {
+        if (keyOf(lstatSync(dir,{bigint:true})) !== key || realpathSync.native(dir) !== dir) {
+          return this.detach(dir);
+        }
+      } catch {return this.detach(dir);}
       if (!child) this.record(name + path.sep);
       else if (event === 'rename') notifyInputs(vscode.Uri.file(path.join(dir,child)),'create');
     });
@@ -112,9 +124,17 @@ export class InputReview {
     this.directories.set(dir,watcher);
   };
 
-  dispose(): void {
+  private detach(dir?: string): void {
     if (!this.directories) return;
-    for (const watcher of this.directories.values()) watcher.close();
+    for (const [file,watcher] of this.directories) {
+      if (dir && file !== dir && !file.startsWith(dir + path.sep)) continue;
+      watcher.close();
+      this.directories.delete(file);
+    }
+  }
+
+  dispose(): void {
+    this.detach();
     this.directories = undefined;
   }
 
@@ -164,7 +184,8 @@ export class InputReview {
   // A scan can straddle a verified save. Accept both ends of that transition,
   // but remember any other observation even if the caller has to rescan.
   beginScan() {
-    if (!this.stamps) return;
+    // A complete diagnostic walk is also evidence during the first command walk.
+    if (!this.stamps) return (current: Map<string,string>) => this.interrupted(new InputsChanged([],current));
     const before = new Map(this.stamps);
     return (current: Map<string,string>) => this.compare(before,current);
   }
@@ -182,11 +203,7 @@ export class InputReview {
 
   interrupted(scan: InputsChanged): void {
     if (!this.stamps && scan.partial) this.additions(scan.partial);
-    for (const [name,value] of scan.partial ?? []) {
-      if (this.stamps) this.record(name,value);
-      else if (!this.initialStamps.has(name)) this.initialStamps.set(name,value);
-      else if (this.initialStamps.get(name) !== value) this.record(name,value);
-    }
+    for (const [name,value] of scan.partial ?? []) this.read(name,value);
     for (const name of scan.paths) {
       if (this.stamps && name.endsWith(path.sep)) this.directoryChanged(name);
       else this.record(name);
@@ -231,7 +248,7 @@ export class InputReview {
       if (generation !== this.generation) return;
       // A verified save may advance a stamp, but only a fresh confirmation
       // can admit a new input, even if it disappears before the next scan.
-      const existing = this.stamps ? this.stamps.has(name) : this.initialStamps.get(name) !== undefined;
+      const existing = this.stamps ? this.stamps.has(name) : this.initialStamps.get(name) != null;
       if (!value || !existing) {this.record(name); return;}
       if (this.changes.get(name)?.stamp === value) this.changes.delete(name);
       this.stamps?.set(name,value);
@@ -257,7 +274,8 @@ export class InputReview {
   async settled(): Promise<void> {
     while (this.pending.size) await Promise.all([...this.pending]);
   }
-  get changed(): boolean {return this.pending.size > 0 || this.changes.size > 0;}
+  get checking(): boolean {return this.pending.size > 0;}
+  get changed(): boolean {return this.checking || this.changes.size > 0;}
   matches(current: Map<string,string>): boolean {
     return !this.changed && (!this.stamps || sameInputs(this.stamps,current));
   }
