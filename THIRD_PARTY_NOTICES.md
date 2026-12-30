@@ -2,7 +2,7 @@
 
 Licenses for dependencies included in the bundled extension.
 
-## @isaacs/nonrecursive-glob-match 1.1.0
+## @isaacs/nonrecursive-glob-match 1.1.14
 
 # Blue Oak Model License
 
@@ -86,7 +86,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## brace-expansion 5.0.12
+## brace-expansion 5.1.6
 
 MIT License
 
@@ -112,7 +112,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## minimatch 11.0.12
+## minimatch 11.0.31
 
 # Blue Oak Model License
 
