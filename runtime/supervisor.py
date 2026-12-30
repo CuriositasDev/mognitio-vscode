@@ -25,6 +25,10 @@ MAX_FRAME = 32 * 1024 * 1024
 CAPTURE = 1024 * 1024
 
 
+class OperationCancelled(Exception):
+    pass
+
+
 class InputsChanged(ValueError):
     def __init__(self, message, paths):
         super().__init__(message)
@@ -285,7 +289,7 @@ class Supervisor:
             self.response(seq, error='A process is already running.')
             return
         try:
-            if self.cancelled or self.finished:
+            if self.finished or (self.cancelled and kind != 'execute'):
                 raise ValueError(self.cancel_reason or 'This operation is no longer available.')
             if kind == 'inspect':
                 if self.toolchain:
@@ -308,7 +312,11 @@ class Supervisor:
                 if self.executed:
                     raise ValueError('The project command was already requested.')
                 self.executed = True
-                result = self.execute(data)
+                try:
+                    self.check_cancelled()
+                    result = self.execute(data)
+                except OperationCancelled:
+                    result = {'status': 'cancelled', 'error': self.cancel_reason, 'outputComplete': True}
                 # A rejected launch consumed no process or publication rights.
                 self.finished = self.executed = result['status'] != 'retry'
                 self.response(seq, result)
@@ -348,6 +356,10 @@ class Supervisor:
                 yield stream, before
         except OSError as error:
             if name != 'mognitio.toml':
+                # The source was listed in the approved snapshot. Losing it
+                # during the read is the same change as losing it before it.
+                if isinstance(error, FileNotFoundError):
+                    raise InputsChanged('The project input set changed.', [name]) from error
                 raise
             self.send({'type': 'invalidated', 'reason': 'manifest'})
             raise ManifestUnavailable('The project manifest became unavailable. Select the project again.') from error
@@ -375,6 +387,10 @@ class Supervisor:
             elif self.sequence == sequence:
                 break
 
+    def check_cancelled(self):
+        if self.cancelled:
+            raise OperationCancelled(self.cancel_reason or 'The operation was cancelled.')
+
     def validate(self, data):
         self.check_root()
         if not self.toolchain:
@@ -392,8 +408,7 @@ class Supervisor:
             if self.target is not None:
                 self.publication_folders = folders
                 self.drain_updates()
-                if self.cancelled:
-                    raise ValueError(self.cancel_reason or 'The operation was cancelled.')
+                self.check_cancelled()
                 folders = self.publication_folders
             # Comparing a selection must not resolve or revalidate the old
             # destination. It may no longer exist or be available for creation.
@@ -650,15 +665,13 @@ class Supervisor:
                 self.expected_entry = {key: project[key] for key in ('name', 'root_namespace')}
             except (KeyError, ValueError, UnicodeError, TypeError):
                 self.expected_entry = None
-        # Auto Save can finish during toolchain validation. Give the host
-        # its revision check even if the old snapshot no longer matches.
-        input_error = None
+        # Only a known input change can be resolved by fresh consent.
+        # Lost project identity, unsafe paths and I/O errors stay failures.
+        changed_paths = []
         try:
             self.check_inputs(inputs)
-        except ManifestUnavailable:
-            raise
-        except (ValueError, OSError) as error:
-            input_error = error
+        except InputsChanged as change:
+            changed_paths = change.paths
         generated = os.path.join(self.toolchain.private_directory, 'build-output')
         argv = [self.toolchain.executable, command, 'mognitio.toml']
         if command == 'run' and args:
@@ -667,15 +680,13 @@ class Supervisor:
             if not self.target:
                 raise ValueError('Choose an output before building.')
             argv += ['-o', generated]
-        if not self.checkpoint('launch'):
-            if self.cancelled:
-                return {'status': 'cancelled', 'error': self.cancel_reason, 'outputComplete': True}
-            # Rechecking the workspace must not erase an input change that
-            # only this process observed, even if the files are restored.
-            return {'status': 'retry', 'inputsChanged': input_error is not None, 'outputComplete': True,
-                    'changedPaths': input_error.paths if isinstance(input_error, InputsChanged) else []}
-        if input_error is not None:
-            raise input_error
+        # A launch needs agreement from both observers. Service the control
+        # pipe even on mismatch so a pending cancellation takes precedence.
+        approved = self.checkpoint('launch')
+        self.check_cancelled()
+        if not approved or changed_paths:
+            return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,
+                    'changedPaths': changed_paths}
         outcome = self.run_child(argv, self.root, command)
         rc = outcome['exitCode']
         result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}

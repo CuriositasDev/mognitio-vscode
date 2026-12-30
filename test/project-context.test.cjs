@@ -342,12 +342,12 @@ for(const order of ['watcher-first','save-first','watcher-during-read'])test('ve
   const f=await fixture(t,['src/example.mgn']),name='src/example.mgn',file=f.docs[0].uri.fsPath;
   const review=new f.api.InputReview();review.reset(await f.api.listInputs(f.root));
   await fs.writeFile(file,'editor saved');
-  if(order==='watcher-first')review.observe(name,file,false);
+  if(order==='watcher-first')review.observe(name,file);
   const saved=review.saved(name,file,'editor saved');
   assert(review.changed);
-  if(order==='watcher-during-read')review.observe(name,file,false);
+  if(order==='watcher-during-read')review.observe(name,file);
   await saved;await review.settled();
-  if(order==='save-first')review.observe(name,file,false);
+  if(order==='save-first')review.observe(name,file);
   assert.equal(review.changed,false);assert(review.matches(await f.api.listInputs(f.root)));
 });
 for(const [label,text,bom] of [['LF','語😀\nnext',false],['CRLF','語😀\r\nnext',false],['BOM and CRLF','語😀\r\nnext',true]])
@@ -390,9 +390,9 @@ for(const order of ['watcher-first','save-first'])test('ordinary saves need no e
     const original=doc.save,name=path.relative(f.root,doc.uri.fsPath);doc.getText=()=> 'after'+doc.version;
     doc.save=async function(){
       const result=await original.call(this);
-      if(order==='watcher-first')review.observe(name,this.uri.fsPath,false);
+      if(order==='watcher-first')review.observe(name,this.uri.fsPath);
       await review.saved(name,this.uri.fsPath,this.getText());
-      if(order==='save-first')review.observe(name,this.uri.fsPath,false);
+      if(order==='save-first')review.observe(name,this.uri.fsPath);
       return result;
     };
   }
@@ -406,9 +406,9 @@ for(const order of ['watcher-first','save-first'])test('verified Auto Save needs
   f.window.showWarningMessage=async(title,options,action)=>{
     f.prompts.push({title,...options,action});assert.equal(f.prompts.length,1);
     const doc=f.docs[1];await fs.writeFile(doc.uri.fsPath,doc.getText());doc.isDirty=false;
-    if(order==='watcher-first')review.observe('src/other.mgn',doc.uri.fsPath,false);
+    if(order==='watcher-first')review.observe('src/other.mgn',doc.uri.fsPath);
     const saved=review.saved('src/other.mgn',doc.uri.fsPath,doc.getText());
-    if(order==='save-first'){await saved;review.observe('src/other.mgn',doc.uri.fsPath,false);}
+    if(order==='save-first'){await saved;review.observe('src/other.mgn',doc.uri.fsPath);}
     return action;
   };
   const inputs=await f.prepare();assert.equal(inputs.files.get('src/other.mgn').toString(),'after1');
@@ -517,7 +517,7 @@ for(const order of ['notified','delayed','watcher first','external rewrite','edi
       void review.saved('src/example.mgn',first.uri.fsPath,first.getText());
       await fs.writeFile(file,other.getText());
       other.isDirty=false;
-      if(order==='watcher first')review.observe(name,file,false);
+      if(order==='watcher first')review.observe(name,file);
       if(order!=='delayed')await review.saved(name,file,other.getText());
       if(order==='external rewrite')await fs.writeFile(file,'external');
       if(order==='edited'){other.version++;f.state.revision++;}
