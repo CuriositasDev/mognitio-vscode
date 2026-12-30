@@ -500,3 +500,29 @@ for(const bom of [false,true])test('a normal editor save preserves CRLF'+(bom?' 
   const inputs=await f.prepare();assert(inputs.files.get('src/example.mgn').equals(bytes));
   assert.equal(f.prompts.length,1);assert.deepEqual(f.saves,['src/example.mgn']);
 });
+
+for(const order of ['notified','delayed','watcher first','external rewrite','edited','new source']){
+  test('Auto Save alongside another save, '+order,async t=>{
+    const f=await fixture(t),review=f.state.review=new f.api.InputReview();
+    review.reset(await f.api.listInputs(f.root));
+    const [first,other]=f.docs,save=first.save.bind(first),file=other.uri.fsPath,name='src/other.mgn';
+    first.save=async()=>{
+      await save();
+      void review.saved('src/example.mgn',first.uri.fsPath,first.getText());
+      await fs.writeFile(file,other.getText());
+      other.isDirty=false;
+      if(order==='watcher first')review.observe(name,file,false);
+      if(order!=='delayed')await review.saved(name,file,other.getText());
+      if(order==='external rewrite')await fs.writeFile(file,'external');
+      if(order==='edited'){other.version++;f.state.revision++;}
+      if(order==='new source')await fs.writeFile(path.join(f.root,'src/new.mgn'),'new');
+      return true;
+    };
+    const snapshot=await f.prepare();
+    const changed=['external rewrite','edited','new source'].includes(order);
+    assert.equal(f.prompts.length,changed?2:1);
+    if(changed)assert.match(f.prompts[1].title,/inputs changed/);
+    assert.deepEqual(f.saves,['src/example.mgn']);
+    assert.equal(snapshot.files.get(name).toString(),order==='external rewrite'?'external':'after1');
+  });
+}

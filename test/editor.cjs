@@ -59,6 +59,22 @@ exports.run=async()=>{
   await vscode.commands.executeCommand('workbench.action.files.revert');
   await until(()=>vscode.languages.getDiagnostics(manifest).some(d=>d.source==='Mognitio'),'discard restores cached diagnostics');
   foreign.dispose();
+  if(!process.env.MOGNITIO_MANIFEST_GATE && !process.env.MOGNITIO_DIAGNOSTIC_GATE){
+    // An extra name outside the input set prevents project execution but
+    // must not prevent the editor from matching saved diagnostics.
+    const alias=path.join(path.dirname(manifest.fsPath),'outside-inputs.toml');
+    fs.linkSync(manifest.fsPath,alias);
+    try{
+      const change=new vscode.WorkspaceEdit();
+      change.insert(manifest,new vscode.Position(0,0),'# draft\n');
+      assert(await vscode.workspace.applyEdit(change));
+      await until(()=>!vscode.languages.getDiagnostics(manifest).some(d=>d.source==='Mognitio'),'dirty hard-linked manifest');
+      await vscode.commands.executeCommand('workbench.action.files.revert');
+      await until(()=>vscode.languages.getDiagnostics(manifest).some(d=>d.source==='Mognitio'),'discard restores hard-linked manifest diagnostics');
+      assert.equal(fs.statSync(manifest.fsPath).ino,fs.statSync(alias).ino);
+      console.log('PASS hard-linked manifest diagnostics after discard');
+    }finally{fs.unlinkSync(alias);}
+  }
   if(process.env.MOGNITIO_MANIFEST_GATE){
     const gate=process.env.MOGNITIO_MANIFEST_GATE;
     fs.writeFileSync(path.join(gate,'pause'),'ready');

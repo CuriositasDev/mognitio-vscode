@@ -12,11 +12,32 @@ export interface ManifestTracking {
   manifestUnavailable: () => void;
 }
 
-// Register the read before yielding. Even a result rejected by a later stamp
-// or content check is evidence for the project's entry history.
-export function inputBytes(name: string, read: Promise<Buffer>, observe?: ManifestObserver): Promise<Buffer> {
-  if (name === manifest && observe) observe(read.then(bytes => bytes.toString('utf8')));
-  return read;
+// All byte reads for commands and links have the same file requirements.
+// An unusable manifest breaks continuity even if a later scan sees it restored.
+// A stamp mismatch on an otherwise regular file only invalidates this read.
+export function inputStamp(st: BigIntStats): string {
+  if (!st.isFile() || st.nlink !== 1n) throw new Error('Unsafe project input. Use regular files without links.');
+  return stamp(st);
+}
+export async function readInputFile(file: string, name: string, tracking?: Partial<ManifestTracking>, expected?: string) {
+  try {
+    const initial = inputStamp(await fs.lstat(file,{bigint:true}));
+    if (expected !== undefined && initial !== expected) return;
+    const fd = await fs.open(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (inputStamp(await fd.stat({bigint:true})) !== initial) return;
+      // Register before yielding, even if a subsequent check rejects the read.
+      const read = fd.readFile();
+      if (name === manifest) tracking?.observeManifest?.(read.then(bytes => bytes.toString('utf8')));
+      const bytes = await read;
+      const after = inputStamp(await fd.stat({bigint:true}));
+      const current = inputStamp(await fs.lstat(file,{bigint:true}));
+      if (initial === after && after === current) return {bytes,identity:initial};
+    } finally {await fd.close();}
+  } catch (error) {
+    if (name === manifest) tracking?.manifestUnavailable?.();
+    throw error;
+  }
 }
 export type Entry = {name: string, root_namespace: string};
 export type Project = {folder: string, root: string, key: string, source: string, sourceKey?: string};
@@ -71,8 +92,38 @@ function inputName(root: string, file: string): string | undefined {
 export function relativeInput(p: Pick<Project,'folder'|'root'>, file: string): string | undefined {
   const direct = inputName(p.folder,file) ?? inputName(p.root,file);
   if (direct) return direct;
-  try {return inputName(p.root,realpathSync.native(file));}
-  catch {return undefined;}
+  // Preserve the name of a deleted draft by resolving the nearest existing
+  // directory. This only establishes membership, never permission to save.
+  let ancestor = file;
+  for (;;) {
+    try {
+      const resolved = realpathSync.native(ancestor);
+      return inputName(p.root,path.join(resolved,path.relative(ancestor,file)));
+    } catch (error) {
+      const parent = path.dirname(ancestor);
+      if (!missing(error) || parent === ancestor) return;
+      ancestor = parent;
+    }
+  }
+}
+export function currentInput(file: string, name: string, unavailable?: () => void): string | undefined {
+  try {return inputStamp(lstatSync(file,{bigint:true}));}
+  catch {
+    if (name === manifest) unavailable?.();
+    return undefined;
+  }
+}
+
+// Match the editor URI itself immediately before a save or navigation.
+// Directory aliases are allowed, but neither matching text nor a matching
+// relative name is sufficient if the alias has since moved.
+export function matchesInput(root: string, name: string, file: string, expected: string, unavailable?: () => void): boolean {
+  try {
+    return currentInput(file,name,unavailable) === expected && realpathSync.native(file) === path.join(root,name);
+  } catch {
+    if (name === manifest) unavailable?.();
+    return false;
+  }
 }
 export function missing(e: unknown): boolean {return (e as NodeJS.ErrnoException)?.code === 'ENOENT';}
 
@@ -181,12 +232,12 @@ export async function inspectInputs(root: string, unavailable?: () => void) {
   // A file stamp covers edits and a directory stamp covers additions and
   // removals. Do no traversal or content reads in the final save turn.
   const current = () => {
-    for (const records of [directories, stamps]) {
-      for (const [name, expected] of records) {
-        const st = lstatSync(path.join(root,name),{bigint:true,throwIfNoEntry:false});
-        if (name === manifest && (!st?.isFile() || st.nlink !== 1n)) unavailable?.();
-        if ((st && stamp(st)) !== expected) return false;
-      }
+    for (const [name,expected] of directories) {
+      const st = lstatSync(path.join(root,name),{bigint:true,throwIfNoEntry:false});
+      if ((st && stamp(st)) !== expected) return false;
+    }
+    for (const [name,expected] of stamps) {
+      if (currentInput(path.join(root,name),name,unavailable) !== expected) return false;
     }
     return true;
   };
@@ -199,13 +250,9 @@ export function sameInputs(a: Map<string,string>, b: Map<string,string>): boolea
 export async function snapshot(root: string, stamps: Map<string,string>, tracking: ManifestTracking): Promise<Inputs> {
   const files = new Map<string,Buffer>();
   for (const [name, expected] of stamps) {
-    const fd = await fs.open(path.join(root, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-      .catch(error => {if (name === manifest) tracking.manifestUnavailable(); throw error;});
-    try {
-      if (stamp(await fd.stat({bigint:true})) !== expected) throw new Error('Changed input: ' + name);
-      files.set(name, await inputBytes(name,fd.readFile(),tracking.observeManifest));
-      if (stamp(await fd.stat({bigint:true})) !== expected) throw new Error('Changed input: ' + name);
-    } finally {await fd.close();}
+    const observed = await readInputFile(path.join(root,name),name,tracking,expected);
+    if (!observed) throw new Error('Changed input: ' + name);
+    files.set(name,observed.bytes);
   }
   if (!sameInputs(stamps, await listInputs(root,tracking.manifestUnavailable))) throw new Error('Project inputs changed. Retry the command.');
   return {files, stamps};

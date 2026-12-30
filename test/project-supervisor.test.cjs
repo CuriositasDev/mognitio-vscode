@@ -382,7 +382,8 @@ os.open = test_open
  const mod=new Module(__filename);
  // The platform parser has separate tests. Keep this fixture independent
  // of the release fields on the machine running the Linux process tests.
- const localFs={...fs,promises:{...fs.promises,async lstat(file,...args){
+ const localFs={...fs,lstatSync:(...args)=>(hooks.lstatSync??fs.lstatSync)(...args),
+  promises:{...fs.promises,async lstat(file,...args){
   if(hooks.lstat)return hooks.lstat(file,...args);
   return fs.promises.lstat(file,...args);
  },async readdir(dir,...args){
@@ -1526,4 +1527,222 @@ for(const extra of [0,1])test('diagnostic size boundary during Run, extra='+extr
  await h.commands.run('run');
  assert(published);
  assert(fs.existsSync(path.join(h.f.root,'started')),h.errors.join(''));
+});
+
+for(const phase of ['validate','saveCheck','preflight','launch'])for(const blocked of [true,false]){
+ test('protect approved output before compilation, '+phase+' protected='+blocked,async t=>{
+  const h=await commandFixture(t,phase),alias=path.join(h.f.directory,'added');
+  const outputRoot=path.dirname(path.dirname(h.output)),other=siblingProject(h,'independent');
+  fs.symlinkSync(blocked?outputRoot:other,alias);
+  await priorBuild(h);
+  const old=fs.statSync(h.output).ino;
+  fs.unlinkSync(h.staged);
+  const doc=phase==='saveCheck'?h.edit(sourceName,'approved'):undefined;
+  await h.pause('build',()=>{
+   h.addFolder(alias);h.removeFolder(1);retarget(alias,blocked?other:outputRoot);
+  },blocked?/protect/i:undefined);
+  assert.equal(fs.statSync(h.output).ino===old,blocked);
+  assert.equal(fs.existsSync(h.staged),!blocked);
+  if(doc)assert.equal(doc.isDirty,blocked);
+ });
+}
+
+test('protect approved output when a folder is still present at confirmation',async t=>{
+ const h=await commandFixture(t,'validate');
+ let removed=false;
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Confirm Build Project'){
+   h.addFolder();
+   h.hooks.enumerate=()=>{
+    h.hooks.enumerate=undefined;
+    h.removeFolder(1);
+    removed=true;
+   };
+  }
+  return action;
+ };
+ await h.commands.run('build');
+ assert(removed);
+ assert(!fs.existsSync(h.output));
+ assert(!fs.existsSync(h.staged));
+ assert.match(h.errors.join('')+h.messages.join(''),/protect/i);
+});
+
+for(const op of ['run','test','build'])for(const accept of [false,true]){
+ test('supervisor evidence on retry, '+op+' accept='+accept,async t=>{
+  const h=await commandFixture(t,'launch'),other=siblingProject(h,'independent');
+  if(op==='build')await priorBuild(h);
+  const old=op==='build'&&fs.statSync(h.output).ino;
+  // The supervisor alone observes this input. Remove it before the
+  // launch checkpoint and force an independent workspace revalidation.
+  const script=path.join(h.f.directory,'runtime/supervisor.py');
+  const transient=path.join(h.f.root,'src','extra.mgn');
+  const code=fs.readFileSync(script,'utf8'),check='self.check_inputs(inputs)';
+  assert(code.includes(check));
+  fs.writeFileSync(script,code.replace(check,
+   "if os.path.exists(os.path.join(self.root, 'pause')): open("+JSON.stringify(transient)+", 'w').close()\n            "+check));
+  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')&&!accept?undefined:action;
+  await h.pause(op,()=>{fs.unlinkSync(transient);h.addFolder(other);});
+  const approvals=h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length;
+  const executed=op==='build'?fs.statSync(h.output).ino!==old:fs.existsSync(path.join(h.f.root,'started'));
+  assert.deepEqual({approvals,executed},{approvals:1,executed:accept});
+ });
+}
+
+// Restore the original path before the next filesystem call. The returned
+// stat alone proves the manifest was not usable during the observation.
+function observeUnsafe(h,file,kind,at){
+ let count=0,observed=false;
+ h.hooks.lstat=async(name,...args)=>{
+  if(name!==file||++count!==at)return fs.promises.lstat(name,...args);
+  const other=file+'.original';
+  fs.renameSync(file,other);
+  try{
+   if(kind==='directory')fs.mkdirSync(file);
+   else if(kind==='hardlink')fs.linkSync(other,file);
+   else fs.symlinkSync(other,file);
+   const stat=await fs.promises.lstat(file,...args);
+   observed=true;return stat;
+  }finally{
+   if(kind==='directory')fs.rmdirSync(file);else fs.unlinkSync(file);
+   fs.renameSync(other,file);
+  }
+ };
+ return ()=>observed;
+}
+
+for(const kind of ['directory','symlink','hardlink'])for(const at of [2,3]){
+ test('observed unsafe manifest during navigation, '+kind+' stat='+at,async t=>{
+  const h=await commandFixture(t,'rename'),state=await priorBuild(h);
+  const old=fs.statSync(h.output).ino,link=await diagnosticLink(h,state,h.f.root);
+  await h.pause('build',async()=>{
+   // Input enumeration comes first, then the pre-read and post-read checks.
+   const seen=observeUnsafe(h,path.join(h.f.root,manifestName),kind,at);
+   await h.hooks.provider.handleTerminalLink(link);
+   assert(seen());
+  });
+  assert.equal(fs.statSync(h.output).ino,old);
+  assert(!state.history.retained);
+ });
+}
+
+for(const kind of ['directory','symlink','hardlink']){
+ test('observed unsafe manifest during save verification, '+kind,async t=>{
+  const h=await commandFixture(t,'validate'),state=await priorBuild(h);
+  const file=path.join(h.f.root,manifestName),old=fs.statSync(h.output).ino;
+  const doc=h.edit(manifestName,fs.readFileSync(file,'utf8'));
+  let seen;
+  h.hooks.prompt=async(title,action)=>{
+   if(title==='Save the selected project inputs?'){
+    seen=observeUnsafe(h,file,kind,1);
+    await doc.save();
+    await state.review.settled();
+   }
+   return action;
+  };
+  await h.commands.run('build');
+  assert(seen());
+  assert.equal(fs.statSync(h.output).ino,old);
+  assert(!state.history.retained);
+ });
+}
+
+for(const missing of ['file','parent','independent']){
+ test('missing alternate input under a directory alias, '+missing,async t=>{
+  const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+  const root=missing==='independent'?siblingProject(h,'sibling'):h.f.root;
+  fs.symlinkSync(root,alias);
+  const doc=h.edit(sourceName,'draft',path.join(alias,sourceName));
+  fs.unlinkSync(path.join(root,sourceName));
+  if(missing==='parent')fs.rmdirSync(path.join(root,'src'));
+  await h.commands.run('test');
+  assert.equal(fs.existsSync(path.join(h.f.root,'started')),missing==='independent');
+  assert(doc.isDirty);
+  if(missing!=='independent')assert.match(h.errors.join(''),/missing|deleted/i);
+ });
+}
+
+for(const change of ['moved','failed save','concurrent edit']){
+ test('pending alternate input after '+change,async t=>{
+  const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+  const other=siblingProject(h,'sibling'),later='src/later.mgn';
+  fs.symlinkSync(h.f.root,alias);
+  for(const root of [h.f.root,other])fs.writeFileSync(path.join(root,later),'original');
+  const first=h.edit(sourceName,'first'),pending=h.edit(later,'do not redirect',path.join(alias,later));
+  const save=first.save.bind(first);
+  first.save=async()=>{
+   if(change!=='failed save')await save();
+   retarget(alias,other);
+   if(change==='concurrent edit')h.edit('src/new.mgn','new');
+   return change!=='failed save';
+  };
+  await h.commands.run('test');
+  assert(pending.isDirty);
+  assert(!fs.existsSync(path.join(h.f.root,'started')));
+  assert.match(h.errors.join(''),/Unsaved: .*src\/later\.mgn/);
+  for(const root of [h.f.root,other])assert.equal(fs.readFileSync(path.join(root,later),'utf8'),'original');
+ });
+}
+
+test('observed unsafe manifest in the supervisor post-read check',async t=>{
+ const h=await commandFixture(t,'autosave'),state=await priorBuild(h);
+ const file=path.join(h.f.root,manifestName),marker=file+'.observe';
+ fs.appendFileSync(path.join(h.f.directory,'runtime/artifacts.py'),`
+original_lstat = os.lstat
+def observe_lstat(name, *args, **kw):
+    if name == ${JSON.stringify(file)} and os.path.exists(name + '.observe'):
+        os.unlink(name + '.observe')
+        os.rename(name, name + '.away')
+        os.symlink(name + '.away', name)
+        try:
+            return original_lstat(name, *args, **kw)
+        finally:
+            os.unlink(name)
+            os.rename(name + '.away', name)
+    return original_lstat(name, *args, **kw)
+os.lstat = observe_lstat
+`);
+ await h.pause('run',()=>fs.writeFileSync(marker,''),/manifest|inputs changed/i);
+ assert(!fs.existsSync(marker));
+ assert(!state.history.retained);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+test('pending alternate input moved while confirming the command',async t=>{
+ const h=await commandFixture(t,'validate'),alias=path.join(h.f.directory,'shortcut');
+ const other=siblingProject(h,'sibling');
+ fs.symlinkSync(h.f.root,alias);
+ const draft=h.edit(sourceName,'draft',path.join(alias,sourceName));
+ h.hooks.prompt=(title,action)=>{
+  if(title==='Confirm Test Project')retarget(alias,other);
+  return action;
+ };
+ await h.commands.run('test');
+ assert(draft.isDirty);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+ assert.match(h.errors.join(''),/Unsaved: src\/demo\.mgn/);
+});
+
+for(const phase of ['validate','rename'])test('observed unsafe manifest on a watcher stat at '+phase,async t=>{
+ const h=await commandFixture(t,phase),state=await priorBuild(h),original=fs.statSync(h.output).ino;
+ const file=path.join(h.f.root,manifestName);
+ let observed=false;
+ await h.pause('build',async()=>{
+  // Only the stat sees the symlink. The independently scheduled manifest
+  // read sees the restored regular file, without a delete notification.
+  const stat=(name,...args)=>{
+   if(name!==file||observed)return fs.lstatSync(name,...args);
+   fs.renameSync(file,file+'.away');
+   fs.symlinkSync(file+'.away',file);
+   try{observed=true;return fs.lstatSync(name,...args);}
+   finally{fs.unlinkSync(file);fs.renameSync(file+'.away',file);}
+  };
+  h.hooks.lstatSync=stat;
+  h.hooks.lstat=async(...args)=>stat(...args);
+  h.notify(manifestName);
+  await state.settled();
+ },phase==='validate'?/manifest|entry/i:undefined);
+ assert(observed);
+ assert.equal(fs.statSync(h.output).ino,original);
+ assert(!state.history.retained);
 });

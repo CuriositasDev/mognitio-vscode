@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
-import {constants, promises as fs, lstatSync} from 'node:fs';
+import {constants, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {entryOf, inputBytes, keyOf, manifest, type ManifestObserver, type ManifestTracking, Project, relativeInput, sameInputs, stamp, type Entry} from './projectContext';
+import {currentInput, entryOf, inputStamp, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking,
+  Project, readInputFile, relativeInput, sameInputs, stamp} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
 function close(fd: FileHandle): void {void fd.close().catch(() => {});}
@@ -87,24 +88,9 @@ export class Candidates {
 export async function verifiedSave(file: string, text: string, tracking?: ManifestTracking, name = path.basename(file)): Promise<string | undefined> {
   if (typeof text !== 'string') return;
   try {
-    const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const before = await fd.stat({bigint:true});
-      if (!before.isFile() || before.nlink !== 1n) {
-        if (name === manifest) tracking?.manifestUnavailable();
-        return;
-      }
-      const bytes = await inputBytes(name,fd.readFile(),tracking?.observeManifest);
-      const after = await fd.stat({bigint:true}), current = await fs.lstat(file,{bigint:true});
-      if (!current.isFile() || current.nlink !== 1n || stamp(before) !== stamp(after) || stamp(before) !== stamp(current)) return;
-      const decoded = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
-      if (decoded !== text) return;
-      return stamp(current);
-    } finally {await fd.close();}
-  } catch (error) {
-    if (name === manifest && (error as NodeJS.ErrnoException)?.code) tracking?.manifestUnavailable();
-    return undefined;
-  }
+    const observed = await readInputFile(file,name,tracking);
+    if (observed && new TextDecoder('utf-8',{fatal:true}).decode(observed.bytes) === text) return observed.identity;
+  } catch { /* Missing, unsafe or undecodable inputs cannot verify an editor save. */ }
 }
 
 // Keep disk evidence from project selection through the launch decision.
@@ -118,16 +104,23 @@ export class InputReview {
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
 
+  // Keep the original assignment of a draft from project selection through
+  // confirmation. Re-resolving just its current URI could lose it entirely.
+  readonly drafts = new Map<vscode.TextDocument,string>();
   constructor(private readonly tracking?: ManifestTracking) {}
 
-  private identity(file: string): string | undefined {
-    try {return stamp(lstatSync(file,{bigint:true}));} catch {return undefined;}
+  track(name: string, doc: vscode.TextDocument): void {
+    if (!doc.isDirty || doc.isClosed) this.drafts.delete(doc);
+    else if (!this.drafts.has(doc)) this.drafts.set(doc,name);
   }
-  observe(name: string, file: string, removed: boolean): void {
-    const value = removed ? undefined : this.identity(file);
-    if (value && value === this.stamps?.get(name)) return;
-    if (this.changes.has(name) && this.changes.get(name) !== value) this.multiple = true;
-    this.changes.set(name,value);
+
+  observe(name: string, file: string, removed: boolean): string | undefined {
+    const value = removed ? undefined : currentInput(file,name,this.tracking?.manifestUnavailable);
+    if (!value || value !== this.stamps?.get(name)) {
+      if (this.changes.has(name) && this.changes.get(name) !== value) this.multiple = true;
+      this.changes.set(name,value);
+    }
+    return value;
   }
   saved(name: string, file: string, text?: string): Promise<string | undefined> {
     if (text === undefined) {
@@ -196,6 +189,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       if (doc.uri.scheme !== 'file') return;
       const name = relativeInput(project, doc.uri.fsPath);
       if (!name) return;
+      this.review?.track(name,doc);
       if (saved) this.saved?.add(name);
       if (saved && this.review) {
         let text: string | undefined;
@@ -226,12 +220,18 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
       if (this.disposed) return;
       const name = relativeInput(project, uri.fsPath);
       if (!name) return;
-      this.review?.observe(name,uri.fsPath,removed);
-      if (name === manifest) {
-        if (removed) this.forgetEntry();
-        this.disk();
-      }
       const active = this.executing;
+      const review = this.review;
+      const value = review?.observe(name,uri.fsPath,removed);
+      if (name === manifest) {
+        // A later asynchronous read may already see a restored file.
+        // Share the first observation with history and active operations.
+        if (removed) this.forgetEntry();
+        const observed = (review || removed) ? value : currentInput(uri.fsPath,name,this.manifestUnavailable);
+        if (active && (!observed || observed !== active.stamps.get(name))) active.changed = true;
+        this.disk();
+        return;
+      }
       if (!active) return;
       if (removed || !active.stamps.has(name)) active.changed = true;
       else void fs.lstat(uri.fsPath, {bigint:true}).then(s => {
@@ -278,7 +278,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     const observation = (async () => {
       const file = await fs.open(path.join(this.project.root, manifest), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        if (!(await file.stat()).isFile()) throw new Error('Invalid project manifest.');
+        inputStamp(await file.stat({bigint:true}));
         return await file.readFile('utf8');
       } finally {await file.close();}
     })();

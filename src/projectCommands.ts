@@ -27,7 +27,7 @@ function configuredPath(): string {
 }
 type Task = {
   command: ProjectCommand, project: Project, source: vscode.CancellationTokenSource,
-  supervisor?: ProjectSupervisor, cancel: () => void, publishing?: boolean, failure?: string
+  supervisor?: ProjectSupervisor, cancel: () => void, protectOutput?: boolean, failure?: string
 };
 
 export class ProjectCommands {
@@ -53,8 +53,8 @@ export class ProjectCommands {
     // Preserve that evidence separately from the live workspace list.
     const local = (vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file' && !f.uri.authority);
     const {observed} = this.inspectWorkspace(local.map(f => f.uri.fsPath));
-    const publishing = [...this.active.values()].filter(t => t.publishing);
-    if (!publishing.length) return;
+    const builds = [...this.active.values()].filter(t => t.protectOutput);
+    if (!builds.length) return;
     try {
       const paths = folders();
       const added = event.added.map(f => {
@@ -62,9 +62,9 @@ export class ProjectCommands {
         if (!project) throw new Error('Cannot resolve ' + f.uri.fsPath);
         return captureProtection(project);
       });
-      for (const task of publishing) void task.supervisor?.protect(added,paths).catch(task.cancel);
+      for (const task of builds) void task.supervisor?.protect(added,paths).catch(task.cancel);
     } catch (error) {
-      for (const task of publishing) {
+      for (const task of builds) {
         task.failure ??= 'Cannot verify the protected workspace areas. ' + String(error);
         task.cancel();
       }
@@ -228,6 +228,7 @@ export class ProjectCommands {
     const review = new InputReview(state);
     state.review = review;
     checkLocation(state);
+    for (const [name,doc] of documents(project)) review.track(name,doc);
     if (review.reset(await listInputs(root,state.manifestUnavailable))) state.revision++;
     const {history} = state;
     const verifyRoot = async () => {
@@ -307,7 +308,24 @@ export class ProjectCommands {
       checkSelection();
       if (command === 'build') output = await destination(root,history,token);
       await validate(false);
-      if (await confirmCommand(project,command,cli,this.server(folder),args,output)) break;
+      const membership = this.workspaceGeneration;
+      if (!await confirmCommand(project,command,cli,this.server(folder),args,output)) continue;
+      checkSelection();
+      if (output) {
+        // Keep observing this destination across saves and every launch retry.
+        // A folder added while the dialog was open can still be present now.
+        task.protectOutput = true;
+        if (membership !== this.workspaceGeneration) {
+          const paths = folders();
+          const current = this.inspectWorkspace(paths).observed;
+          const added = current.flatMap((p,i) => {
+            if (!p) throw new Error('Cannot resolve ' + paths[i]);
+            return p.folder === folder ? [] : [captureProtection(p)];
+          });
+          await sup.protect(added,paths);
+        }
+      }
+      break;
     }
     checkSelection();
     report('Checking inputs');
@@ -336,13 +354,14 @@ export class ProjectCommands {
             return folders();
           }
         };
+        let publishing = false;
         const tracking: NonNullable<ProjectState['executing']> = {
           stamps:snapshot.stamps, changed:false,
           observing: pending => {
-            if (task.publishing) void sup.observing(pending).catch(task.cancel);
+            if (publishing) void sup.observing(pending).catch(task.cancel);
           },
           manifestChanged: current => {
-            if (task.publishing && (generation !== history.generation ||
+            if (publishing && (generation !== history.generation ||
                 JSON.stringify(entry) !== JSON.stringify(current))) {
               task.failure ??= 'The project entry changed before publication. Confirm the destination again.';
               task.cancel();
@@ -361,9 +380,7 @@ export class ProjectCommands {
             inputsChanged = review.changed || tracking.changed || state.revision !== revision ||
               [...documents(project).values()].some(doc => doc.isDirty);
             const allowed = snapshot.current() && !inputsChanged;
-            // Capture additions throughout compilation, including any that
-            // disappear before the supervisor asks to stage the output.
-            if (allowed && command === 'build') task.publishing = true;
+            publishing = allowed && command === 'build';
             return allowed;
           },
           started: () => {
@@ -378,7 +395,7 @@ export class ProjectCommands {
           beforeStage: checkDestination,
           beforePublication: checkDestination,
           beforeCommit: async () => {
-            if (!task.publishing) return false;
+            if (!publishing) return false;
             // Recheck aliases and drain all manifest reads, including any
             // observations queued while the supervisor checked its inputs.
             await checkDestination();
@@ -399,7 +416,7 @@ export class ProjectCommands {
         report('Reviewing changed inputs');
         // Retry stale workspace checks against the approved revision.
         // The next pass still compares every file, edit and pending save.
-        approvedRevision = run.inputsChanged ? -1 : run.revision;
+        approvedRevision = run.inputsChanged || run.result.inputsChanged ? -1 : run.revision;
         run = await attempt();
       }
       const {snapshot,tracking,result} = run;

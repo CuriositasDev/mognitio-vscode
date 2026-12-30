@@ -6,6 +6,9 @@
 - Review unsaved inputs, pass literal arguments, stop a running operation and confirm output replacement.
 - Navigate from verified compiler locations and messages in the result terminal to the exact source range.
 - Insert seven Mognitio snippets, including in Restricted Mode. Language server compatibility is unchanged.
+- Protect the approved output from confirmation through build completion. Keep input changes detected by the supervisor across launch retries.
+- Revoke command approvals for unsafe manifests while preserving editor diagnostics for regular files with extra hard links.
+- Keep missing or redirected drafts in the unsaved list, recheck editor aliases before navigating and recognize Auto Save during another save.
 - Revoke approvals when a manifest disappears during a read or a different entry follows an incomplete manifest. Keep diagnostic size limits separate from command approval.
 - Include project files opened through alternate directory paths. Refuse ambiguous saves and recheck the path before writing.
 - Remember the protected paths seen when a workspace folder was added, even if its alias later moves.
