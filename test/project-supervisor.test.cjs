@@ -295,6 +295,7 @@ sys.addaudithook(observe)
  const script=phase==='rename'?publication:path.join(f.directory,phase==='build'?'cli':'runtime/supervisor.py');
  const waitAt={
   saveCheck:'self.validate(data)',preflight:'self.validate(data)',compare:'content = stream.read()',validate:'self.validate(data)',build:'os.chmod(target,0o755)',
+  sourceOpen:'before = os.fstat(fd)',sourceRead:'content = stream.read()',
   autosave:'self.check_inputs(inputs)',launch:'generated = os.path.join(self.toolchain.private_directory',
   stage:'self.target.stage(generated',grant:'self.target.revalidate(self.publication_folders, self.may_write)',
   rename:'if may_rename is not None and not may_rename():'
@@ -309,6 +310,7 @@ sys.addaudithook(observe)
  const barrier=[
   ...(check?["self.checks = getattr(self, 'checks', 0) + 1"]:[]),
   (check?'if self.checks == '+check+' and ':'if ')+
+    (phase.startsWith('source')?"name == 'src/demo.mgn' and ":"")+
     "os.path.exists(os.path.join(self.root, 'pause')):",
   "    os.unlink(os.path.join(self.root, 'pause'))",
   "    open(os.path.join(self.root, 'ready'), 'w').close()",
@@ -624,6 +626,130 @@ for(const op of ['run','test','build'])for(const accept of [false,true]){
   assert.match(h.messages.join(''),accept?/Exit code 0/:/\[Mognitio\] cancelled/);
  });
 }
+
+// Hold the descriptor open in either reader while the directory entry changes.
+async function duringSourceRead(h,phase,op,change,error){
+ const file=path.join(h.f.root,sourceName);
+ if(phase!=='snapshot')return h.pause(op,()=>change(file),error);
+ h.hooks.afterRead=read=>{
+  if(read!==file)return;
+  h.hooks.afterRead=undefined;
+  change(file);
+ };
+ await h.commands.run(op);
+ assert(!h.hooks.afterRead);
+ if(error)assert.match(h.errors.join(''),error);
+ else assert.deepEqual(h.errors,[]);
+}
+
+for(const phase of ['snapshot','sourceOpen','sourceRead']){
+ for(const replace of [false,true])test('source changes mid-read, '+phase+' replace='+replace,async t=>{
+  const h=await commandFixture(t,phase==='snapshot'?'validate':phase),state=await priorBuild(h);
+  const original=fs.statSync(h.output).ino;
+  fs.unlinkSync(h.staged);
+  h.messages.length=0;
+  h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+  await duringSourceRead(h,phase,'build',file=>{
+   if(replace){
+    fs.writeFileSync(file+'.tmp','new source');
+    fs.renameSync(file+'.tmp',file);
+   }else fs.unlinkSync(file);
+   if(phase==='sourceRead'){
+    if(replace)h.notify(sourceName);
+    else h.hooks.deleted(h.f.root,sourceName);
+   }
+  });
+  assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+  assert(h.details.at(-1).includes((replace?'Modified: ':'Removed: ')+sourceName));
+  assert.match(h.messages.join(''),/\[Mognitio\] cancelled/);
+  assert(!fs.existsSync(h.staged));
+  assert.equal(fs.statSync(h.output).ino,original);
+  assert(state.history.previous(h.output));
+  if(!replace)fs.writeFileSync(path.join(h.f.root,sourceName),'restored');
+  await h.commands.run('build');
+  assert.match(h.details.at(-1),/Replace previous build/);
+  assert.notEqual(fs.statSync(h.output).ino,original);
+  assert.deepEqual(h.errors,[]);
+ });
+
+ test('unsafe replacement mid-read, '+phase,async t=>{
+  const h=await commandFixture(t,phase==='snapshot'?'validate':phase);
+  await duringSourceRead(h,phase,'test',file=>{
+   fs.unlinkSync(file);
+   fs.writeFileSync(file+'.tmp','linked source');
+   fs.linkSync(file+'.tmp',file);
+  },/unsafe project input/i);
+  assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+  assert(!fs.existsSync(path.join(h.f.root,'started')));
+ });
+}
+
+for(const kind of ['edit','addition','replacement'])test('snapshot review uses fresh bytes, '+kind,async t=>{
+ const phase=kind==='replacement'?'sourceRead':'snapshot',added=kind==='addition';
+ const h=await commandFixture(t,phase==='snapshot'?'validate':phase),log=path.join(h.f.root,'started');
+ const name=added?'src/extra.mgn':sourceName;
+ h.hooks.prompt=(title,action)=>{
+  if(title.startsWith('Project inputs changed'))assert(!fs.existsSync(log));
+  return action;
+ };
+ await duringSourceRead(h,phase,'test',file=>{
+  if(kind==='replacement'){
+   fs.writeFileSync(file+'.tmp','updated');
+   fs.renameSync(file+'.tmp',file);
+  }else fs.writeFileSync(path.join(h.f.root,name),'updated');
+ });
+ assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,1);
+ assert(h.details.at(-1).includes((added?'Added: ':'Modified: ')+name));
+ assert.equal(fs.readFileSync(log,'utf8'),added?'source snapshot\n':'updated');
+});
+
+for(const when of ['open','first stat','last scan'])test('snapshot review sees a disappearing source at '+when,async t=>{
+ const h=await commandFixture(t,'validate'),file=path.join(h.f.root,sourceName);
+ let scanned=false;
+ h.hooks.open=async (name,...args)=>{
+  if(name===file && when==='open')fs.unlinkSync(file);
+  const fd=await fs.promises.open(name,...args);
+  if(name===file && when==='first stat')fs.unlinkSync(file);
+  return fd;
+ };
+ h.hooks.afterRead=name=>{
+  if(name===file)h.hooks.enumerate=()=>{scanned=true;};
+ };
+ h.hooks.lstat=(name,...args)=>{
+  if(scanned && name===file)fs.unlinkSync(file);
+  return fs.promises.lstat(name,...args);
+ };
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.commands.run('test');
+ assert.deepEqual(h.errors,[]);
+ assert.match(h.details.at(-1),/Removed: src\/demo\.mgn/);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+test('snapshot rejects repeated disappearances that prevent a stable review',async t=>{
+ const h=await commandFixture(t,'validate'),file=path.join(h.f.root,'src/temporary.mgn');
+ let vanished=0;
+ h.hooks.afterRead=name=>{
+  if(name===path.join(h.f.root,sourceName))h.hooks.enumerate=()=>fs.writeFileSync(file,'temporary');
+ };
+ h.hooks.lstat=(name,...args)=>{
+  if(name===file && ++vanished<10)fs.unlinkSync(file);
+  return fs.promises.lstat(name,...args);
+ };
+ await h.commands.run('test');
+ assert(vanished>1 && vanished<10);
+ assert.match(h.errors.join(''),/Project inputs changed/);
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
+
+test('snapshot rejects a source read error without offering to continue',async t=>{
+ const h=await commandFixture(t,'validate');
+ await duringSourceRead(h,'snapshot','test',()=>{
+  throw Object.assign(new Error('input read failure'),{code:'EIO'});
+ },/input read failure/);
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+ assert(!fs.existsSync(path.join(h.f.root,'started')));
+});
 
 test('source disappears between the supervisor listing and file read',async t=>{
  const h=await commandFixture(t,'compare'),file=path.join(h.f.root,'src/other.mgn');
