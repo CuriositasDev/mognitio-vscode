@@ -154,7 +154,6 @@ export class ProjectLinks implements vscode.Disposable {
     let evidence: SourceRead | undefined, finished = false;
     tracking.observeSource = value => {evidence = value; finished = true;};
     const read = this.loadInput(root,name,tracking);
-    if (name === manifest) return read;
     // Success and failure both precede close. Cleanup can finish in a
     // later command but supplies no observation about that command.
     return this.share(state,read,project => {
@@ -266,13 +265,14 @@ export class ProjectLinks implements vscode.Disposable {
       const owner = membership(state);
       let deferred: Promise<void> | undefined;
       const scan = new InputScan('src',(name,key) => {
+        if (!this.live(owner)) return false;
         const build = this.observer(owner)?.executing?.build;
         if (!build || build.hasDirectory(name,key)) return true;
         deferred = build.done;
         return false;
       });
       const listing = listInputs(root,this.tracking(state),scan);
-      const names = await this.share(state,listing,project => project.observeSources(listing,{scan}));
+      const names = await this.share(state,listing,project => project.observeSources(listing,scan));
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
         throw Error('Changed source set');
       }

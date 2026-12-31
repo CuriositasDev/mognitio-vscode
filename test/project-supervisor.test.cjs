@@ -17,9 +17,9 @@ function disableSourceWatch(directory){
  assert(code.includes(call));
  fs.writeFileSync(script,code.replace(call,'-1'));
 }
-async function fixture(t,program,setup){
+async function fixture(t,program,setup,nested=false){
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mognitio-supervisor-test-'));
- const root=path.join(directory,'project');fs.mkdirSync(root);fs.mkdirSync(path.join(root,'src'));
+ const root=path.join(directory,nested?'workspace':'','project');fs.mkdirSync(root,{recursive:true});fs.mkdirSync(path.join(root,'src'));
  fs.writeFileSync(path.join(root,'mognitio.toml'),'[project]\nname="demo"\nroot_namespace="Demo"\n');
  fs.writeFileSync(path.join(root,'src/demo.mgn'),'source snapshot\n');
  const runtime=path.join(directory,'runtime');fs.mkdirSync(runtime);
@@ -275,7 +275,7 @@ for(const delivered of [true,false])test('transport loss after rename with publi
 
 // Exercise the real host, supervisor and filesystem together. Pause on the
 // supervisor side so the editor can change after a request has crossed IPC.
-async function commandFixture(t,phase,consume='src/demo.mgn'){
+async function commandFixture(t,phase,consume='src/demo.mgn',nested=false){
  const program=[
   "if os.path.exists('diagnose'):",
   " print('mgn: src/demo.mgn:1:1: type: invalid value [bytes 0,1)',file=sys.stderr);sys.exit(1)",
@@ -286,7 +286,7 @@ async function commandFixture(t,phase,consume='src/demo.mgn'){
   "else:",
   " with open('started','a') as log: log.write(open('src/demo.mgn').read())"
  ].join('\n');
- const f=await fixture(t,program);
+ const f=await fixture(t,program,undefined,nested);
  await f.supervisor.dispose();
  const publication=path.join(f.directory,'publication.py');
  fs.copyFileSync('runtime/artifacts.py',publication);
@@ -300,18 +300,19 @@ def observe(event,args):
   Path(${JSON.stringify(staged)}).touch()
 sys.addaudithook(observe)
 `);
- const script=phase==='rename'?publication:path.join(f.directory,['build','consume'].includes(phase)?'cli':'runtime/supervisor.py');
+ const script=['rename','fsync'].includes(phase)?publication:path.join(f.directory,['build','consume'].includes(phase)?'cli':'runtime/supervisor.py');
  const waitAt={
   saveCheck:'self.validate(data)',preflight:'self.validate(data)',compare:'content = stream.read()',validate:'self.validate(data)',build:'os.chmod(target,0o755)',
-  consume:'os.chmod(target,0o755)',monitor:'fd = self.libc.inotify_init1(',approved:'self.check_cancelled()',
+  consume:'os.chmod(target,0o755)',monitor:'fd = self.libc.inotify_init1(',approved:'self.check_cancelled()',lookup:'self.check_root()',
   walk:'if any(os.path.islink(os.path.join(parent, name))',finalScan:'self.check_inputs(inputs, launch_stamps)',
   sourceOpen:'before = os.fstat(fd)',sourceRead:'content = stream.read()',
   autosave:'changed_paths = []',launch:'generated = os.path.join(self.toolchain.private_directory',
   stage:'self.target.stage(generated',grant:'self.target.revalidate(self.publication_folders, self.may_write)',
-  rename:'if may_rename is not None and not may_rename():'
+  fsync:'os.fsync(self.parent_fd)',rename:'if may_rename is not None and not may_rename():'
  }[phase];
  const code=fs.readFileSync(script,'utf8');
  const offset=phase==='rename'?code.indexOf('if self.previous is None:',code.indexOf('def publish(')):
+   phase==='lookup'?code.indexOf('def settle_inputs('):
    ['preflight','approved'].includes(phase)?code.indexOf('def execute('):0;
  const start=code.indexOf(waitAt,offset);
  assert(start>=0);
@@ -338,7 +339,7 @@ sys.addaudithook(observe)
   "        time.sleep(.005)",''
  ].join('\n'+indent).replaceAll('self.root',JSON.stringify(f.root));
  // Instrument the last callback in both rename paths, after all prior checks.
- if(phase==='rename'){
+ if(phase==='rename'||phase==='fsync'){
   assert.equal(indent.length,12);
   fs.writeFileSync(script,code.replace('import ctypes','import time\nimport ctypes').replaceAll('\n'+indent+waitAt,'\n'+indent+barrier+waitAt));
  }else fs.writeFileSync(script,code.slice(0,start)+barrier+code.slice(start));
@@ -2027,9 +2028,15 @@ for(const command of ['test','run'])for(const mode of ['swap','unchanged','unava
  ].join('\n'),mode==='unavailable'?disableSourceWatch:undefined);
  let text='';
  const result=await f.supervisor.execute({...f.options,command},{stream(_,data){text+=data.toString();}});
- assert.equal(result.exitCode,1);
- assert.match(text,/invalid value/);
- assert.equal(result.confirmedStderr,mode==='unchanged'?text:undefined);
+ if(mode==='unavailable'){
+  assert.equal(result.status,'cancelled');
+  assert.match(result.error,/Cannot monitor/);
+  assert.equal(text,'');assert.equal(result.confirmedStderr,undefined);
+ }else{
+  assert.equal(result.exitCode,1);
+  assert.match(text,/invalid value/);
+  assert.equal(result.confirmedStderr,mode==='unchanged'?text:undefined);
+ }
 });
 
 for(const phase of ['saveCheck','build'])test('delayed note notification, '+phase,async t=>{
@@ -2095,6 +2102,240 @@ for(const op of ['build','test'])test('nested watch handoff, '+op,async t=>{
   assert.match(h.messages.join(''),/Exit code 1/);
   assert.equal(h.commands.links.results.size,0);
  }
+});
+
+// A late publication veto alone cannot prove that compilation never ran.
+function nextChild(h,command){
+ const marker=command==='build'?path.join(h.f.directory,'build-output'):path.join(h.f.root,'started');
+ if(command==='build')fs.unlinkSync(marker);
+ return ()=>fs.existsSync(marker);
+}
+
+for(const [command,phase] of [['run','approved'],['test','approved'],['build','approved'],['build','rename']])
+ test('ancestor replacement, '+command+' '+phase,async t=>{
+ const h=await commandFixture(t,phase,undefined,true),root=h.f.root,state=await priorBuild(h);
+ const before=fs.statSync(h.output).ino,parent=path.dirname(root),started=nextChild(h,command);
+ h.messages.length=0;
+ fs.unlinkSync(h.staged);
+ await h.pause(command,()=>{
+  // No MOVE_SELF event for the project itself. Even identical inputs
+  // cannot transfer an approval to a different working directory.
+  fs.renameSync(parent,parent+'.old');
+  fs.cpSync(parent+'.old',parent,{recursive:true});
+ });
+ assert.equal(started(),phase==='rename');
+ if(phase==='approved')assert(!fs.existsSync(h.staged));
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+});
+
+test('pinned launch cannot enter a replacement during process creation',async t=>{
+ const f=await fixture(t,"print(open('src/demo.mgn').read())",directory=>{
+  const script=path.join(directory,'runtime/supervisor.py');
+  const code=fs.readFileSync(script,'utf8'),point='process = subprocess.Popen(';
+  assert(code.includes(point));
+  fs.writeFileSync(script,code.replace(point,[
+   "if phase == 'run':",
+   "    os.rename(self.root,self.root+'.old')",
+   "    shutil.copytree(self.root+'.old',self.root)",
+   "    with open(os.path.join(self.root,'src/demo.mgn'),'w') as target: target.write('different project')",point
+  ].join('\n        ')));
+ });
+ let text='';
+ await f.supervisor.execute(f.options,{stream:(_,bytes)=>{text+=bytes;}});
+ assert.doesNotMatch(text,/different project/);
+});
+
+for(const cmd of ['run','test','build'])for(const kind of ['entry','source','lookup','accept','other'])
+ test('post-approval editor change, '+cmd+' '+kind,async t=>{
+ const h=await commandFixture(t,kind==='lookup'?'lookup':'approved'),root=h.f.root,state=await priorBuild(h);
+ const before=fs.statSync(h.output).ino,started=nextChild(h,cmd);
+ const proceed=kind==='accept'||kind==='other';
+ h.messages.length=0;
+ h.hooks.prompt=(title,action)=>!proceed&&title.startsWith('Project inputs changed')?undefined:action;
+ let doc;
+ await h.pause(cmd,()=>{
+  doc=kind==='entry'?h.edit(manifestName,h.f.inputs.get(manifestName).toString().replace('Demo','Other')):
+   h.edit(kind==='other'?'notes.txt':sourceName,'late draft');
+ },kind==='entry'?/entry changed|cancelled/i:undefined);
+ assert.equal(started(),proceed);
+ assert.equal(fs.statSync(h.output).ino!==before,cmd==='build'&&proceed);
+ assert.equal(doc.isDirty,kind!=='accept');
+ if(kind==='entry'){
+  assert.deepEqual(state.history.args,[]);
+  assert(!state.history.previous(h.output));
+ }else{
+  assert(state.history.previous(h.output));
+  assert.equal(h.confirmations.filter(m=>m.startsWith('Project inputs changed')).length,kind==='other'?0:1);
+  if(kind==='accept'&&cmd!=='build')assert.equal(fs.readFileSync(path.join(root,'started'),'utf8'),'late draft');
+ }
+});
+
+for(const command of ['run','test','build'])for(const kind of ['alias','observer','equivalent','cancel'])
+ test('post-approval observation, '+command+' '+kind,async t=>{
+ const h=await commandFixture(t,'approved'),alias=h.alias(),state=await priorBuild(h);
+ const before=fs.statSync(h.output).ino,text=h.f.inputs.get(manifestName).toString(),started=nextChild(h,command);
+ h.messages.length=0;
+ await h.pause(command,async()=>{
+  if(kind==='alias')retarget(alias,h.f.directory);
+  else if(kind==='cancel')h.commands.active.get(state.project.key).cancel();
+  else{
+   state.observeManifest(Promise.resolve(kind==='observer'?text.replace('Demo','Other'):text+'# same entry\n'));
+   state.observeManifest(Promise.resolve(text));
+   await state.settled();
+  }
+ },kind==='observer'?/entry changed|cancelled/i:undefined);
+ const valid=kind==='equivalent',retain=valid||kind==='cancel';
+ assert.equal(started(),valid);
+ assert.equal(fs.statSync(h.output).ino!==before,command==='build'&&valid);
+ assert.equal(!!state.history.args.length,retain);
+ assert.equal(!!state.history.previous(h.output),retain);
+});
+
+for(const method of ['open','lstat'])for(const closed of [false,true])
+ test('pending manifest identity, '+method+' closed='+closed,async t=>{
+ const h=await commandFixture(t,'rename'),root=h.f.root,state=await priorBuild(h);
+ const link=await diagnosticLink(h,state,root),before=fs.statSync(h.output).ino;
+ const result=h.commands.links.results.get(link.terminal),manifest=path.join(root,manifestName);
+ let release,ready,seen=0;
+ const gate=new Promise(resolve=>{release=resolve;});
+ const hit=new Promise(resolve=>{ready=resolve;});
+ t.after(release);
+ await h.pause('build',async()=>{
+  h.hooks[method]=async(file,...args)=>{
+   if(file===manifest&&++seen===(method==='lstat'?2:1)){
+    h.hooks[method]=undefined;
+    // Only this diagnostic read sees the lookup failure.
+    try{await fs.promises[method](file+'.missing',...args);}
+    catch(e){assert.equal(e.code,'ENOENT');ready();await gate;throw e;}
+   }
+   return fs.promises[method](file,...args);
+  };
+  h.notify(sourceName);
+  await hit;
+  if(closed)h.commands.links.close(link.terminal);
+  setTimeout(release,160);
+ });
+ await result.pending;
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+});
+
+for(const command of ['run','test','build'])for(const code of ['ENOTDIR','ENOSPC','ENOENT','EMFILE'])
+ test('initial native watch failure, '+command+' '+code,async t=>{
+ const h=await commandFixture(t,'launch'),state=await priorBuild(h),before=fs.statSync(h.output).ino;
+ const script=path.join(h.f.directory,'runtime/supervisor.py'),src=fs.readFileSync(script,'utf8');
+ const call=code==='EMFILE'?'self.libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)':
+  'self.libc.inotify_add_watch(fd, os.fsencode(path), mask)';
+ const started=nextChild(h,command);
+ assert(src.includes(call));
+ fs.writeFileSync(script,src.replace(call,"(ctypes.set_errno(__import__('errno')."+code+"), -1)[1]"));
+ h.messages.length=0;
+ await h.commands.run(command);
+ assert(!started());
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+ assert.match(h.messages.join('')+h.errors.join(''),/monitor|root|cancelled/i);
+});
+
+for(const mode of ['ENOENT','ENOSPC','move','alias','namesake'])
+ test('review root event, '+mode,async t=>{
+ const h=await commandFixture(t,'saveCheck'),root=h.f.root,alias=mode==='alias'&&h.alias();
+ const state=await priorBuild(h),before=fs.statSync(h.output).ino,draft=h.edit(sourceName,'draft');
+ let registered=false;
+ h.hooks.watch=(dir,...args)=>{
+  if(dir===root){
+   registered=true;
+   if(mode.startsWith('E'))throw Object.assign(Error('Watch failed'),{code:mode});
+  }
+  return fs.watch(dir,...args);
+ };
+ await h.pause('build',async()=>{
+  fs.mkdirSync(path.join(root,'src/generated'));
+  h.hooks.created('src/generated',root);
+  await state.settled();
+  assert(registered);
+  if(mode==='move'||alias){
+   const target=alias||root;
+   fs.renameSync(target,target+'.away');fs.renameSync(target+'.away',target);
+  }
+  if(mode==='namesake')fs.writeFileSync(path.join(root,path.basename(root)),'note');
+  await wait(60);
+ },mode.startsWith('E')?/entry changed|cancelled|monitor/i:undefined);
+ const valid=mode==='namesake';
+ assert.equal(draft.isDirty,!valid);
+ assert.equal(fs.statSync(h.output).ino!==before,valid);
+ assert.equal(!!state.history.args.length,valid);
+ assert.equal(!!state.history.previous(h.output),valid);
+});
+
+for(const kind of ['root','entry','comment','source'])test('published result drains '+kind,async t=>{
+ const h=await commandFixture(t,'fsync'),root=h.f.root,state=await priorBuild(h),before=fs.statSync(h.output).ino;
+ h.messages.length=0;
+ await h.pause('build',()=>{
+  assert.notEqual(fs.statSync(h.output).ino,before);
+  if(kind==='root'){fs.renameSync(root,root+'.away');fs.renameSync(root+'.away',root);}
+  else if(kind==='source')fs.writeFileSync(path.join(root,sourceName),'edit');
+  else{
+   const text=h.f.inputs.get(manifestName).toString();
+   fs.writeFileSync(path.join(root,manifestName),kind==='entry'?text.replace('Demo','Other'):text+'# comment\n');
+  }
+ });
+ assert.match(h.messages.join(''),/Built /);
+ const valid=kind==='source'||kind==='comment';
+ assert.equal(!!state.history.args.length,valid);
+ assert.equal(!!state.history.previous(h.output),valid);
+});
+
+test('retired diagnostic traversal stays out of a rejoined project',async t=>{
+ const h=await commandFixture(t,'build'),root=h.f.root,state=await priorBuild(h);
+ const link=await diagnosticLink(h,state,root),result=h.commands.links.results.get(link.terminal);
+ let resume,ready,visited=false;
+ const gate=new Promise(resolve=>{resume=resolve;});
+ const hit=new Promise(resolve=>{ready=resolve;});
+ t.after(resume);
+ h.hooks.enumerate=async dir=>{
+  if(dir===path.join(root,'src')){h.hooks.enumerate=undefined;ready();await gate;}
+ };
+ h.notify(sourceName);await hit;
+ h.removeFolder(0);h.addFolder(root);
+ fs.renameSync(h.output,h.output+'.old');
+ h.messages.length=0;
+ await h.pause('build',async()=>{
+  const added=path.join(root,'src/new');
+  fs.mkdirSync(added);fs.writeFileSync(path.join(added,'note.txt'),'note');
+  h.hooks.enumerate=dir=>{if(dir===added)visited=true;};
+  resume();await result.pending;
+ });
+ assert(!visited);
+ assert.match(h.messages.join(''),/Built /);
+});
+
+for(const lost of ['file','folder'])test('subtree evidence from a partial scan, '+lost,async t=>{
+ const h=await commandFixture(t,'saveCheck'),root=h.f.root,state=await priorBuild(h);
+ const draft=h.edit(sourceName,'draft'),dir=path.join(root,'src/generated'),extra=path.join(dir,'extra.mgn');
+ const missing=path.join(dir,lost==='file'?'missing.mgn':'child');
+ // Isolate the directory listing from supplementary child notifications.
+ h.hooks.watch=()=>({on(){},close(){}});
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('test',async()=>{
+  fs.mkdirSync(dir);fs.writeFileSync(extra,'temporary');
+  if(lost==='file')fs.writeFileSync(missing,'lost');else fs.mkdirSync(missing);
+  h.hooks.lstat=async(file,...args)=>{
+   if(file===missing){h.hooks.lstat=undefined;fs.rmSync(missing,{recursive:true});}
+   return fs.promises.lstat(file,...args);
+  };
+  h.hooks.created('src/generated',root);
+  await state.settled();
+  fs.unlinkSync(extra);
+ });
+ assert(draft.isDirty);
+ assert.match(h.details.at(-1),/Temporary: .*src\/generated\/extra\.mgn/);
+ if(lost==='file')assert.match(h.details.at(-1),/Temporary: .*src\/generated\/missing\.mgn/);
+ assert.doesNotMatch(h.details.at(-1),/src\/demo\.mgn,|Modified: src\/demo\.mgn/);
 });
 
 for(const mode of ['replaced','alias','register','error'])test('subscription verifies root, '+mode,async t=>{
@@ -2780,24 +3021,31 @@ for(const phase of ['entry','comment','closed'])test('diagnostic evidence lifeti
    await click;
   };
  }
- let chosen=false,checked=false;
+ let chosen=false;
  h.hooks.pick=items=>{
-  if(!chosen&&items.some(i=>i.id==='add')){chosen=true;return items.find(i=>i.id==='add');}
+  if(!chosen&&items.some(i=>i.id==='add')){
+   chosen=true;
+   // A pending identity check now settles before argument selection.
+   // Restore the entry during selection to exercise the second transition.
+   if(!closed)fs.writeFileSync(file,original);
+   return items.find(i=>i.id==='add');
+  }
   return items[0];
  };
  h.hooks.input=()=> 'selected';
- h.hooks.prompt=async(title,action)=>{
-  if(title==='Confirm Run Project'){
-   if(!closed)fs.writeFileSync(file,phase==='entry'?original.replace('Demo','Other'):original+'# comment\n');
-   resume();
-   await click;
-   if(!closed)fs.writeFileSync(file,original);
-   checked=true;
-  }
-  return action;
- };
- await h.commands.run('run');
- assert(checked&&chosen);
+ const operation=h.commands.run('run');
+ if(!closed){
+  const current=()=>h.commands.states.get(state.project.key);
+  try{
+   for(let i=0;i<300&&!current()?.history.entry;i++)await wait(5);
+   assert.equal(current()?.history.entry?.root_namespace,'Demo');
+   assert(current().observing);
+   assert(!chosen);
+   fs.writeFileSync(file,phase==='entry'?original.replace('Demo','Other'):original+'# comment\n');
+  }finally{resume();await click;}
+ }
+ await operation;
+ assert(chosen);
  if(closed)assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
  assert.equal(fs.existsSync(path.join(root,'started')),phase!=='entry',h.errors.join(''));
  if(phase==='entry'){
@@ -3269,7 +3517,8 @@ test('Build cancels before launch if a source directory cannot be monitored',asy
  assert.match(h.messages.join(''),/cancelled.*Cannot monitor source directory/i);
  assert.doesNotMatch(h.messages.join(''),/Exit code/);
  assert.equal(fs.statSync(h.output).ino,before);
- assert(state.history.previous(h.output));
+ assert(!state.history.previous(h.output));
+ assert.deepEqual(state.history.args,[]);
 });
 
 // Only the real path receives the deletion, never the workspace alias.

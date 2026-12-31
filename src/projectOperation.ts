@@ -93,7 +93,7 @@ export class ProjectOperation {
       else this.host.lostRoot(this.project, reason === 'manifest' ?
         'The project manifest became unavailable. Select the project again.' : undefined);
     });
-    const cli = await this.supervisor.inspectCli(this.cliPath,folders()).catch(error => {
+    const cli = await this.supervisor.inspectCli(this.cliPath,folders(),this.project).catch(error => {
       this.guard();
       throw new Error('CLI check failed: ' + error.message);
     });
@@ -173,15 +173,15 @@ export class ProjectOperation {
     };
     const tracking: NonNullable<ProjectState['executing']> = {
       stamps:snapshot.stamps, changed:false,
-      diskChanged: () => {diskChanged = true; revoke();},
+      diskChanged: () => {tracking.revokeLaunch?.(); diskChanged = true; revoke();},
       observing: pending => {
         if (!pending) revoke();
-        if (publishing) void supervisor.observing(pending).catch(() => this.cancel());
+        if (publishing || tracking.revokeLaunch) void supervisor.observing(pending).catch(() => this.cancel());
       },
       manifestChanged: current => {
-        if (publishing && (generation !== state.history.generation || JSON.stringify(entry) !== JSON.stringify(current))) {
-          this.cancel('The project entry changed before publication. Confirm the destination again.');
-        }
+        if (generation === state.history.generation && JSON.stringify(entry) === JSON.stringify(current)) return;
+        if (tracking.revokeLaunch) tracking.revokeLaunch();
+        else if (publishing) this.cancel('The project entry changed before publication. Confirm the destination again.');
       }
     };
     state.executing = tracking;
@@ -199,6 +199,13 @@ export class ProjectOperation {
         if (state.observing || review.checking) return false;
         inputsChanged = review.changed || tracking.changed || state.revision !== prepared || dirtyInputs(state).length > 0;
         const allowed = snapshot.current() && !inputsChanged;
+        // Consent remains revocable while the supervisor completes its
+        // own checks. After start, edits affect only results and publication.
+        if (allowed) tracking.revokeLaunch = () => {
+          if (inputsChanged) return;
+          inputsChanged = true;
+          void supervisor.revokeLaunch().catch(() => this.cancel());
+        };
         publishing = allowed && !!output;
         // Only now has the supervisor subscribed and checked the snapshot.
         if (publishing) {
@@ -208,6 +215,7 @@ export class ProjectOperation {
         return allowed;
       },
       started: () => {
+        tracking.revokeLaunch = undefined;
         review.dispose();
         state.review = undefined;
         report('Running');
@@ -225,6 +233,7 @@ export class ProjectOperation {
       }
     });
     const result = await execution;
+    tracking.revokeLaunch = undefined;
     if (result.status === 'retry' && result.workspaceFolder && !this.removed(result.workspaceFolder,membership,workspaceFolders)) {
       throw new Error(result.error ?? 'Cannot verify a workspace folder.');
     }

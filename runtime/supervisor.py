@@ -1,6 +1,7 @@
 """Operation-scoped Linux process supervisor. Control uses framed JSON only."""
 import base64
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -148,8 +149,10 @@ class SourceWatch:
         wd = self.libc.inotify_add_watch(fd, os.fsencode(path), mask)
         if wd < 0:
             error = OSError(ctypes.get_errno(), 'Cannot monitor source directory.', path)
-            if isinstance(error, FileNotFoundError):
+            if path != self.root and isinstance(error, FileNotFoundError):
                 raise error
+            if path == self.root and error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ESTALE):
+                self.invalidate_links('root')
             self.error = error
             return
         relative = os.path.relpath(path, self.root)
@@ -226,10 +229,9 @@ class SourceWatch:
         except OSError as error:
             self.error = error
         if self.error:
-            # Failure after registration breaks an existing continuity proof.
-            # An unavailable monitor from the outset has no such history.
-            if self.paths:
-                self.invalidate_links('entry')
+            # Even the first registration must cover history inherited
+            # from previous commands, including the manifest.
+            self.invalidate_links('entry')
             self.close()
         elif self.changed:
             self.invalidate_links()
@@ -330,6 +332,7 @@ class Supervisor:
         self.root = os.path.realpath(root)
         self.root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         self.root_identity = os.fstat(self.root_fd)
+        self.workspace = root
         self.operation = operation
         self.sequence = 0
         self.incoming = bytearray()
@@ -481,6 +484,11 @@ class Supervisor:
                     self.stdin_queue.extend(raw)
             self.response(seq, {})
             return
+        if kind == 'revokeLaunch':
+            # Only applies to the current attempt, before the first child.
+            self.launch_revoked = True
+            self.response(seq, {})
+            return
         if kind == 'observing':
             if not isinstance(data.get('pending'), bool):
                 self.cancelled = True
@@ -536,6 +544,8 @@ class Supervisor:
             if kind == 'inspect':
                 if self.toolchain:
                     raise ValueError('The toolchain was already inspected.')
+                self.workspace = data.get('folder', self.workspace)
+                self.check_root(data.get('rootKey'))
                 self.toolchain = Toolchain(data.get('cliPath', ''), data['workspaceFolders'])
                 outcome = self.run_child([self.toolchain.executable, '--version'], self.root, 'version', 10, 4096)
                 description = self.toolchain.describe()
@@ -560,9 +570,7 @@ class Supervisor:
                 except OperationCancelled:
                     result = {'status': 'cancelled', 'error': self.cancel_reason, 'outputComplete': True}
                 finally:
-                    if self.source_events:
-                        self.source_events.close()
-                        self.source_events = None
+                    self.finish_monitor()
                 # A rejected launch consumed no process or publication rights.
                 self.finished = self.executed = result['status'] != 'retry'
                 self.response(seq, result)
@@ -575,13 +583,36 @@ class Supervisor:
             else:
                 self.response(seq, error=str(exc))
 
-    def check_root(self):
+    def finish_monitor(self):
+        monitor, self.source_events = self.source_events, None
+        if monitor is None:
+            return
+        # A rename is final. Later observations still retire stale candidates
+        # and navigation, without rewriting the result of a completed command.
         try:
-            st = os.stat(self.root)
-            if (st.st_dev, st.st_ino) != (self.root_identity.st_dev, self.root_identity.st_ino):
-                raise ValueError('The project root changed. Select the project again.')
+            changes = monitor.poll()
+            self.check_root()
+            if 'mognitio.toml' in changes:
+                self.check_entry(self.expected_entry)
         except (OSError, ValueError):
+            # The identity checks notify the host before raising.
+            pass
+        finally:
+            monitor.close()
+
+    def check_root(self, expected=None):
+        try:
+            st = self.root_identity
+            if ((expected is not None and expected != f'{st.st_dev}:{st.st_ino}') or
+                    os.path.realpath(self.workspace) != self.root or
+                    not os.path.samestat(os.stat(self.workspace), st)):
+                raise ValueError('The project root changed. Select the project again.')
+        except (OSError, ValueError) as error:
             self.send({'type': 'invalidated', 'reason': 'root'})
+            if self.source_events:
+                self.cancelled = True
+                self.cancel_reason = 'The project root changed. Select the project again.'
+                raise OperationCancelled(self.cancel_reason) from error
             raise
 
     @staticmethod
@@ -685,6 +716,10 @@ class Supervisor:
         complete = True
         captured = True
         started = time.monotonic()
+        if cwd == self.root:
+            # The child changes directory before closing inherited FDs. A path
+            # swap after the last check must not redirect its working directory.
+            cwd = f'/proc/self/fd/{self.root_fd}'
         process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True, close_fds=True)
         self.active = process
@@ -889,13 +924,37 @@ class Supervisor:
         self.poll_control(0, lambda _: None)
         return self.approved and not self.cancelled
 
+    def settle_inputs(self, verified_manifest=None):
+        # A disk lookup can outlast a revocation, and a host check can
+        # outlast a rename. Before granting launch or publication, require
+        # both input channels to be quiet at the same point.
+        monitor = self.source_events
+        while True:
+            self.drain_updates(wait_for_observations=True)
+            self.check_cancelled()
+            monitor.poll()
+            if 'mognitio.toml' in monitor.changed:
+                current = self.check_entry(self.expected_entry)
+                # After compilation an in-place edit restored byte for byte
+                # is harmless if the final input comparison already passed.
+                if verified_manifest is not None and current == verified_manifest and not monitor.manifest_replaced:
+                    monitor.changed.discard('mognitio.toml')
+                    monitor.poll()
+            self.check_root()
+            if monitor.changed or monitor.error:
+                return
+            if not any(key.data == 'control' or key.data is monitor for key, _ in self.selector.select(0)):
+                return
+
     def may_write(self, verified_manifest=None):
         # Check for revocation after the filesystem checks, just before
         # creating the staging directory or renaming the completed artifact.
         while not self.cancelled:
-            self.drain_updates(wait_for_observations=True)
-            if self.cancelled or not self.protection_pending:
-                break
+            self.settle_inputs(verified_manifest)
+            if self.source_events.changed or self.source_events.error:
+                raise InputsChanged('Source tree changed.', [])
+            if not self.protection_pending:
+                return True
             self.protection_pending = False
             try:
                 self.target.revalidate(self.publication_folders)
@@ -908,20 +967,7 @@ class Supervisor:
                         continue
                 self.cancelled = True
                 self.cancel_reason = self.cancel_reason or 'The protected area changed or could not be verified: ' + str(error)
-        if self.cancelled:
-            return False
-        monitor = self.source_events
-        changes = monitor.poll()
-        if 'mognitio.toml' in changes:
-            current = self.check_entry(self.expected_entry)
-            # After the final input comparison the compiler has already
-            # finished. An in-place edit restored byte for byte is harmless.
-            if verified_manifest is not None and current == verified_manifest and not monitor.manifest_replaced:
-                monitor.changed.discard('mognitio.toml')
-                changes = monitor.poll()
-        if changes or monitor.error:
-            raise InputsChanged('Source tree changed.', [])
-        return True
+        return False
 
     def execute(self, data):
         command = data['command']
@@ -949,8 +995,11 @@ class Supervisor:
         # Only a known input change can be resolved by fresh consent.
         # Lost project identity, unsafe paths and I/O errors stay failures.
         changed_paths = []
+        self.launch_revoked = self.observation_pending = False
         monitor = self.source_events = SourceWatch(self.root, self.libc, self.selector, self.send)
         monitor.watch(self.root, True)
+        if monitor.error:
+            return {'status': 'cancelled', 'error': str(monitor.error), 'outputComplete': True}
         try:
             launch_stamps = self.check_inputs(inputs)
         except InputScanLimit as error:
@@ -970,12 +1019,11 @@ class Supervisor:
         # pipe even on mismatch so a pending cancellation takes precedence.
         approved = self.checkpoint('launch')
         self.check_cancelled()
-        changed_paths.extend(monitor.poll())
-        if 'mognitio.toml' in monitor.changed:
-            self.check_entry(self.expected_entry)
-        if monitor.error and (command == 'build' or monitor.invalidated in ('entry', 'root')):
+        self.settle_inputs()
+        changed_paths = sorted(set(changed_paths) | monitor.changed)
+        if monitor.error:
             return {'status': 'cancelled', 'error': str(monitor.error), 'outputComplete': True}
-        if not approved or changed_paths:
+        if not approved or self.launch_revoked or changed_paths:
             return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,
                     'changedPaths': changed_paths}
         monitor.compiling = True
@@ -1067,6 +1115,9 @@ class Supervisor:
                     result['status'] = 'cancelled'
                     if self.cancel_reason:
                         result['error'] = self.cancel_reason
+            except OperationCancelled:
+                # The host supplies the specific reason for a local veto.
+                result.update(status='cancelled', error=self.cancel_reason)
             except InputScanLimit as error:
                 result.update(status='cancelled', error=str(error))
             except InputsChanged:

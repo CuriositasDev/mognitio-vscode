@@ -103,6 +103,7 @@ export class InputReview {
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
   private directories: Map<string,{key: string; watcher: FSWatcher}> | undefined = new Map();
+  private readonly parents: FSWatcher[] = [];
 
   // An explicit undefined remembers a draft outside this project. An alias
   // can move a draft in either direction, even as Auto Save makes it clean.
@@ -166,7 +167,7 @@ export class InputReview {
     if (listedKey && key !== listedKey) this.record(name + path.sep);
     if (current?.key === key) return;
     if (current) this.detach(dir);
-    const watcher = watch(dir,{persistent:false},(event,child) => {
+    const watcher = this.watch(dir,(event,child) => {
       const entry = entries.get(dir);
       if (entry?.watcher !== watcher) return;
       if (root && event === 'rename') {
@@ -186,16 +187,38 @@ export class InputReview {
     });
     const lostEvents = () => {
       if (entries.get(dir)?.watcher !== watcher) return;
-      if (root) root.forgetEntry();
-      else this.record(name + path.sep);
+      this.tracking?.forgetEntry();
     };
     watcher.on('error',lostEvents);
     entries.set(dir,{key,watcher});
-    if (root) checkLocation(root);
+    if (root) {
+      // A self-rename and a namesake child produce the same fs.watch
+      // filename. The parent reports the actual directory entry, even
+      // when a move has already been reversed by the next event turn.
+      for (const target of new Set([dir,root.project.folder])) {
+        const parent = this.watch(path.dirname(target),(event,child) => {
+          if (entries.get(dir)?.watcher !== watcher) return;
+          if (!child) lostEvents();
+          else if (event === 'rename' && child === path.basename(target)) root.lostRoot?.(root.project);
+        });
+        parent.on('error',lostEvents);
+        this.parents.push(parent);
+      }
+      checkLocation(root);
+    }
+  }
+
+  private watch(dir: string, notify: (event: string, child: string | null) => void): FSWatcher {
+    try {return watch(dir,{persistent:false},notify);}
+    catch (error) {
+      this.tracking?.forgetEntry();
+      throw error;
+    }
   }
 
   private detach(dir?: string): void {
     if (!this.directories) return;
+    if (!dir) for (const parent of this.parents.splice(0)) parent.close();
     for (const [file,{watcher}] of this.directories) {
       if (dir && file !== dir && !file.startsWith(dir + path.sep)) continue;
       watcher.close();
@@ -228,7 +251,7 @@ export class InputReview {
   track(name: string | undefined, doc: vscode.TextDocument): void {
     if (this.drafts.has(doc)) {
       const original = this.drafts.get(doc);
-      if (original !== name) this.moved ??= original ?? name;
+      if (original !== name) this.destinationChanged((original ?? name)!);
       if (doc.isClosed) this.drafts.delete(doc);
     } else if (doc.isDirty && !doc.isClosed) {
       this.drafts.set(doc,name);
@@ -246,7 +269,10 @@ export class InputReview {
     this.checkDestination();
   }
 
-  destinationChanged(name: string): void {this.moved ??= name;}
+  destinationChanged(name: string): void {
+    this.moved ??= name;
+    this.tracking?.executing?.revokeLaunch?.();
+  }
 
   checkDestination(): void {
     if (this.moved) throw new Error('The save destination changed. Review ' + this.moved + ' before retrying.');
@@ -349,6 +375,7 @@ export class InputReview {
     const proof = this.proofs.get(name);
     const expected = this.stamps ? this.stamps.get(name) : proof?.value;
     if (value && value === expected && (!text || text === proof?.text)) return;
+    this.tracking?.executing?.revokeLaunch?.();
     const first = this.changes.get(name);
     if (first) {
       if (first.stamp !== value || (text && first.text && text !== first.text)) first.stamp = undefined;

@@ -349,7 +349,7 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     // child directory must not hide its siblings later in the same listing.
     unvisited.delete(name);
     const removed: string[] = [];
-    if (!subtree) tracking?.observeDirectory?.(name,entries);
+    tracking?.observeDirectory?.(name,entries);
     // A new selection can arrive while a sibling file's stat is pending.
     for (const entry of entries) if (entry.isDirectory()) unvisited.add(path.join(name,entry.name));
     for (const entry of entries) {
