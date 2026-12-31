@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0
 
 - Use Test, Run and Build from the Command Palette in a trusted project. Select the CLI separately from the language server, pass literal arguments and stop an operation during setup or execution.
 - Review unsaved inputs before running a command. Recognize Auto Save, keep missing drafts visible and reject ambiguous or redirected saves, including edits opened through directory aliases.
