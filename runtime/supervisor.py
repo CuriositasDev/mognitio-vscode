@@ -114,7 +114,7 @@ class SourceWatch:
         self.selector = selector
         self.paths = {}  # watch descriptor -> (project-relative directory, present at launch)
         self.pending = set()
-        self.compiling = False
+        self.phase = 'launch'
         self.manifest_replaced = False
         self.changed = set()
         self.error = None
@@ -210,8 +210,9 @@ class SourceWatch:
                         self.changed.add(listing + os.sep)
                 else:
                     break
-                # Stop accumulating source paths after a conclusive change,
-                # but keep the shared root watch until the attempt ends.
+                # A retry must report every observed path through the last
+                # drain. After launch a conclusive change needs only the root
+                # watch to retain entry and membership evidence.
                 if self.error or self.manifest_replaced or (self.changed and self.changed != {'mognitio.toml'}):
                     # Bound the tail under churn. Even after an error, it may
                     # include root loss or overflow in a later buffer.
@@ -224,7 +225,7 @@ class SourceWatch:
                         queued.value -= len(tail)
                         self.observe(tail, listing)
                     self.pending.clear()
-                    self.root_only = True
+                    self.root_only = self.phase != 'launch'
                     break
         except OSError as error:
             self.error = error
@@ -258,7 +259,7 @@ class SourceWatch:
                 continue
             if parent is None or (self.root_only and parent != '.'):
                 continue
-            if mask & IN_OPEN and not (self.compiling and name and mask & IN_ISDIR):
+            if mask & IN_OPEN and not (self.phase == 'compile' and name and mask & IN_ISDIR):
                 continue
             if not name:
                 self.changed.add(parent + os.sep)
@@ -332,6 +333,10 @@ class Supervisor:
         self.root = os.path.realpath(root)
         self.root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         self.root_identity = os.fstat(self.root_fd)
+        # Keep all project I/O and the child's cwd on the same open directory.
+        # The final dot lets IN_DONT_FOLLOW check the directory, not the proc
+        # link. The original workspace path remains a separate identity check.
+        self.project_dir = f'/proc/self/fd/{self.root_fd}/.'
         self.workspace = root
         self.operation = operation
         self.sequence = 0
@@ -360,9 +365,9 @@ class Supervisor:
         for fd in (0, 1):
             os.set_blocking(fd, False)
         self.selector.register(0, selectors.EVENT_READ, 'control')
-        self.root_key = root_key(root)
+        self.root_key = root_key(self.project_dir)
         self.record_path = os.path.join(runtime_directory(), self.root_key + '-' + operation + '.json')
-        if pending(root):
+        if pending(self.project_dir):
             raise ValueError('A previous operation cleanup remains unconfirmed.')
         self.libc = ctypes.CDLL(None, use_errno=True)
         if self.libc.prctl(36, 1, 0, 0, 0) != 0:
@@ -495,6 +500,11 @@ class Supervisor:
                 self.cancel_reason = 'The pending project observation could not be verified.'
             else:
                 self.observation_pending = data['pending']
+                # Even a clean observation can outlast validation of the
+                # workspace, CLI and output. Reuse the full preflight on retry
+                # without claiming an edit or asking for unnecessary consent.
+                if self.observation_pending:
+                    self.launch_revoked = True
             self.response(seq, {})
             return
         if kind == 'protect':
@@ -547,7 +557,7 @@ class Supervisor:
                 self.workspace = data.get('folder', self.workspace)
                 self.check_root(data.get('rootKey'))
                 self.toolchain = Toolchain(data.get('cliPath', ''), data['workspaceFolders'])
-                outcome = self.run_child([self.toolchain.executable, '--version'], self.root, 'version', 10, 4096)
+                outcome = self.run_child([self.toolchain.executable, '--version'], self.project_dir, 'version', 10, 4096)
                 description = self.toolchain.describe()
                 expected = ('Mognitio ' + description['version'] + '\n').encode()
                 if (outcome['exitCode'] != 0 or outcome['stdout'] != expected or outcome['stderr']
@@ -570,7 +580,10 @@ class Supervisor:
                 except OperationCancelled:
                     result = {'status': 'cancelled', 'error': self.cancel_reason, 'outputComplete': True}
                 finally:
-                    self.finish_monitor()
+                    observed = self.finish_monitor()
+                if result['status'] == 'retry' and observed:
+                    paths = observed.union(result.get('changedPaths', ()))
+                    result.update(inputsChanged=True, changedPaths=sorted(paths))
                 # A rejected launch consumed no process or publication rights.
                 self.finished = self.executed = result['status'] != 'retry'
                 self.response(seq, result)
@@ -599,6 +612,7 @@ class Supervisor:
             pass
         finally:
             monitor.close()
+        return monitor.changed
 
     def check_root(self, expected=None):
         try:
@@ -624,7 +638,7 @@ class Supervisor:
         # A source replaced or removed after open can lose its last link.
         # Reject an unsafe successor before requesting a fresh snapshot.
         if name != 'mognitio.toml' and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
-            self.require_input(os.lstat(os.path.join(self.root, name)))
+            self.require_input(os.lstat(os.path.join(self.project_dir, name)))
             raise InputsChanged('The project inputs changed.', [name])
         self.require_input(info)
 
@@ -633,7 +647,7 @@ class Supervisor:
         # Both entry validation and the subsequent byte comparison can be
         # the only witness to a missing manifest. Report it before any retry.
         try:
-            filename = os.path.join(self.root, name)
+            filename = os.path.join(self.project_dir, name)
             fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, 'rb') as stream:
                 before = os.fstat(fd)
@@ -703,7 +717,7 @@ class Supervisor:
                 if self.target is not None and self.executed:
                     raise ValueError('The selected output changed during execution.')
                 replacement = OutputTarget(output['path'], folders,
-                    [os.path.join(self.root, name) for name in data.get('inputs', {})], output.get('previous'))
+                    [os.path.join(self.project_dir, name) for name in data.get('inputs', {})], output.get('previous'))
                 if self.target is not None:
                     self.target.close()
                 self.target = replacement
@@ -716,10 +730,6 @@ class Supervisor:
         complete = True
         captured = True
         started = time.monotonic()
-        if cwd == self.root:
-            # The child changes directory before closing inherited FDs. A path
-            # swap after the last check must not redirect its working directory.
-            cwd = f'/proc/self/fd/{self.root_fd}'
         process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True, close_fds=True)
         self.active = process
@@ -871,14 +881,14 @@ class Supervisor:
             actual = {'mognitio.toml'}
             unvisited = set()
             try:
-                collect_sources(self.root, actual, unvisited, self.source_events, initial=baseline is None)
+                collect_sources(self.project_dir, actual, unvisited, self.source_events, initial=baseline is None)
                 break
             except FileNotFoundError as error:
                 if not error.filename:
                     raise
                 # A listed child that vanished is known missing. Only the
                 # remaining unexplored subtrees are still unknown.
-                unvisited.discard(os.path.relpath(error.filename, self.root))
+                unvisited.discard(os.path.relpath(error.filename, self.project_dir))
                 changed.update(name for name in expected ^ actual if unvisited.isdisjoint(source_parents(name)))
         else:
             raise InputScanLimit('The source tree keeps changing. Retry the command.')
@@ -894,7 +904,7 @@ class Supervisor:
         for name, raw in self.source_events.draining(inputs.items()):
             if os.path.isabs(name) or '..' in name.split('/'):
                 raise ValueError('Invalid input snapshot path.')
-            filename = os.path.join(self.root, name)
+            filename = os.path.join(self.project_dir, name)
             with self.open_input(name) as (stream, before):
                 content = stream.read()
                 # This read can see a different entry than the earlier check.
@@ -996,8 +1006,8 @@ class Supervisor:
         # Lost project identity, unsafe paths and I/O errors stay failures.
         changed_paths = []
         self.launch_revoked = self.observation_pending = False
-        monitor = self.source_events = SourceWatch(self.root, self.libc, self.selector, self.send)
-        monitor.watch(self.root, True)
+        monitor = self.source_events = SourceWatch(self.project_dir, self.libc, self.selector, self.send)
+        monitor.watch(self.project_dir, True)
         if monitor.error:
             return {'status': 'cancelled', 'error': str(monitor.error), 'outputComplete': True}
         try:
@@ -1026,12 +1036,12 @@ class Supervisor:
         if not approved or self.launch_revoked or changed_paths:
             return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,
                     'changedPaths': changed_paths}
-        monitor.compiling = True
-        outcome = self.run_child(argv, self.root, command)
+        monitor.phase = 'compile'
+        outcome = self.run_child(argv, self.project_dir, command)
         # Consume any outstanding compiler opens before verification starts
         # walking the tree itself. Keep monitoring actual changes until commit.
         monitor.poll()
-        monitor.compiling = False
+        monitor.phase = 'verify'
         rc = outcome['exitCode']
         result = {'status': 'cancelled' if self.cancelled else 'finished', 'outputComplete': outcome['outputComplete']}
         if self.cancelled and self.cancel_reason:
@@ -1079,7 +1089,9 @@ class Supervisor:
                     result['confirmedStderr'] = text
             except InputsChanged:
                 monitor.invalidate_links()
-            except (OSError, ValueError):
+            except (OSError, ValueError, OperationCancelled):
+                # Losing the project during navigation checks invalidates
+                # links and history, but the CLI already returned its result.
                 pass
         if not self.cleanup_confirmed:
             result.update(status='pending', error='Verification cleanup could not be confirmed.')

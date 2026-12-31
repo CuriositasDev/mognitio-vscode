@@ -304,6 +304,7 @@ sys.addaudithook(observe)
  const waitAt={
   saveCheck:'self.validate(data)',preflight:'self.validate(data)',compare:'content = stream.read()',validate:'self.validate(data)',build:'os.chmod(target,0o755)',
   consume:'os.chmod(target,0o755)',monitor:'fd = self.libc.inotify_init1(',approved:'self.check_cancelled()',lookup:'self.check_root()',
+  diagnosis:'self.check_inputs(inputs, baseline=launch_stamps)',
   walk:'if any(os.path.islink(os.path.join(parent, name))',finalScan:'self.check_inputs(inputs, launch_stamps)',
   sourceOpen:'before = os.fstat(fd)',sourceRead:'content = stream.read()',
   autosave:'changed_paths = []',launch:'generated = os.path.join(self.toolchain.private_directory',
@@ -350,7 +351,7 @@ import os
 original_open = os.open
 def test_open(file, *args, **kwargs):
     marker = os.path.join(${JSON.stringify(f.root)}, 'miss')
-    if file == os.path.join(${JSON.stringify(f.root)}, 'mognitio.toml') and os.path.exists(marker):
+    if isinstance(file, str) and file.endswith('/mognitio.toml') and os.path.exists(marker):
         count = int(Path(marker).read_text())
         if count == 1:
             os.unlink(marker)
@@ -582,6 +583,13 @@ function retarget(alias,target){
  fs.unlinkSync(alias);
  fs.symlinkSync(target,alias);
 }
+// Exercise independent observers even when the editor host misses a move.
+function omitEntryEvents(h,entry){
+ const parent=path.dirname(entry),name=path.basename(entry);
+ h.hooks.watch=(dir,opts,notify)=>fs.watch(dir,opts,(kind,child)=>{
+  if(dir!==parent||child!==name)notify(kind,child);
+ });
+}
 async function priorBuild(h){
  await h.commands.run('build');
  assert.deepEqual(h.errors,[]);
@@ -790,7 +798,7 @@ function onScan(h,dir,action){
  fs.appendFileSync(path.join(h.f.directory,'runtime/artifacts.py'),`
 scan = os.scandir
 def move(directory):
-    if directory == ${JSON.stringify(dir)}:
+    if isinstance(directory, str) and os.path.realpath(directory) == ${JSON.stringify(dir)}:
         ${action}
     return scan(directory)
 os.scandir = move
@@ -951,7 +959,8 @@ function interruptScans(h,dir,marker,count,atStage=false){
 scan = os.scandir
 def moving(directory):
     marker = Path(${JSON.stringify(marker)})
-    if ${atStage?`not os.path.exists(${JSON.stringify(h.staged)}) or `:""}directory != ${JSON.stringify(dir)} or (marker.exists() and marker.stat().st_size >= ${count}):
+    if (not isinstance(directory, str) or os.path.realpath(directory) != ${JSON.stringify(dir)}
+            or ${atStage?`not os.path.exists(${JSON.stringify(h.staged)}) or `:""}(marker.exists() and marker.stat().st_size >= ${count})):
         return scan(directory)
     with marker.open('a') as f:
         f.write('x')
@@ -1303,6 +1312,7 @@ async function diagnosticLink(h,state,alias){
 }
 for(const phase of ['validate','rename'])test('a link detecting a root switch invalidates the active operation at '+phase,async t=>{
  const h=await commandFixture(t,phase),alias=h.alias();
+ omitEntryEvents(h,alias);
  const state=await priorBuild(h),original=fs.statSync(h.output).ino;
  const link=await diagnosticLink(h,state,alias);
  await h.pause(phase==='rename'?'build':'test',async()=>{
@@ -2130,6 +2140,129 @@ for(const [command,phase] of [['run','approved'],['test','approved'],['build','a
  assert(!state.history.previous(h.output));
 });
 
+// Exchange only the ancestor while the supervisor subscribes. There is
+// no move event for the project itself or its existing source directory.
+for(const name of ['src','src/lib'])test('pinned input monitor, '+name,async t=>{
+ const extra=name+'/extra.mgn',h=await commandFixture(t,'consume',extra,true);
+ if(name!=='src')sourceLibrary(h);
+ const state=await priorBuild(h),before=fs.statSync(h.output).ino;
+ const workspace=path.dirname(h.f.root);
+ omitEntryEvents(h,workspace);
+ fs.cpSync(workspace,workspace+'.other',{recursive:true});
+ const script=path.join(h.f.directory,'runtime/supervisor.py');
+ const code=fs.readFileSync(script,'utf8'),call='wd = self.libc.inotify_add_watch(fd, os.fsencode(path), mask)';
+ assert(code.includes(call));
+ fs.writeFileSync(script,code.replace(call,[
+  'workspace = '+JSON.stringify(workspace),
+  'swap = initial and path.endswith("/'+name+'")',
+  'if swap:',
+  '    os.rename(workspace,workspace+".away")',
+  '    os.rename(workspace+".other",workspace)',
+  call,
+  'if swap:',
+  '    os.rename(workspace,workspace+".other")',
+  '    os.rename(workspace+".away",workspace)',
+  '    open(workspace+".swapped","w").close()'
+ ].join('\n        ')));
+ await h.pause('build',async()=>{
+  assert(fs.existsSync(workspace+'.swapped'));
+  const file=path.join(h.f.root,extra);
+  fs.writeFileSync(file,'intermediate');
+  await consumeIntermediate(h);
+  fs.unlinkSync(file);
+ });
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert(state.history.previous(h.output));
+ assert.match(h.messages.join(''),/inputs changed/i);
+});
+
+for(const cmd of ['run','test','build'])test('diagnostic exit survives ancestor replacement, '+cmd,async t=>{
+ const h=await commandFixture(t,'diagnosis',undefined,true),state=await priorBuild(h);
+ const root=h.f.root,parent=path.dirname(root);
+ h.messages.length=0;
+ fs.writeFileSync(path.join(root,'diagnose'),'');
+ await h.pause(cmd,()=>{
+  fs.renameSync(parent,parent+'.old');
+  fs.cpSync(parent+'.old',parent,{recursive:true});
+ });
+ assert.match(h.messages.join(''),/failed.*Exit code 1/);
+ assert(!h.commands.links.results.has(h.hooks.terminal));
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+});
+
+for(const cmd of ['run','test','build'])for(const earlier of [false,true])
+ test('monitor close remembers late input, '+cmd+' earlier='+earlier,async t=>{
+ const h=await commandFixture(t,'launch'),state=await priorBuild(h);
+ const started=nextChild(h,cmd),before=fs.statSync(h.output).ino;
+ const script=path.join(h.f.directory,'runtime/supervisor.py'),code=fs.readFileSync(script,'utf8');
+ const poll='changes = monitor.poll()';
+ assert(code.includes(poll));
+ fs.writeFileSync(script,code.replace(poll,[
+  'late = os.path.join(self.root,"src/late.mgn")',
+  'open(late,"w").close()',
+  'os.unlink(late)',poll
+ ].join('\n            ')));
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause(cmd,()=>{
+  if(earlier)fs.writeFileSync(path.join(h.f.root,sourceName),'external');
+  h.addFolder(siblingProject(h,'independent'));
+ });
+ assert(!started());
+ const detail=h.details.at(-1);
+ assert.match(detail,/Temporary: src\/late\.mgn/);
+ assert.equal(detail.includes('Modified: src/demo.mgn'),earlier);
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert(state.history.previous(h.output));
+});
+
+for(const kind of ['cli','output','unchanged'])test('pending launch revalidates '+kind,async t=>{
+ const h=await commandFixture(t,'approved'),state=await priorBuild(h);
+ const cmd=kind==='cli'?'run':'build',started=nextChild(h,cmd);
+ let release;
+ const pending=new Promise(resolve=>{release=resolve;});
+ t.after(release);
+ await h.pause(cmd,()=>{
+  state.track(pending);
+  setTimeout(()=>{
+   if(kind==='cli')h.workspace.getConfiguration=()=>({inspect:()=>({globalValue:'/other/mgn'})});
+   if(kind==='output')fs.writeFileSync(h.output,'user edit');
+   release();
+  },80);
+ },kind==='cli'?/CLI setting changed/i:kind==='output'?/output changed/i:undefined);
+ assert.equal(started(),kind==='unchanged');
+ if(kind==='output')assert.equal(fs.readFileSync(h.output,'utf8'),'user edit');
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+});
+
+for(const cmd of ['run','build'])test('obsolete save proof cannot revoke '+cmd,{timeout:10000},async t=>{
+ const h=await commandFixture(t,'approved'),state=await priorBuild(h);
+ const draft=h.edit(sourceName,'saved'),started=nextChild(h,cmd);
+ let release,hit,previous;
+ const pending=new Promise(resolve=>{release=resolve;});
+ const reading=new Promise(resolve=>{hit=resolve;});
+ t.after(release);
+ h.hooks.prompt=async(title,action)=>{
+  if(title!=='Confirm Test Project')return action;
+  previous=state.review;
+  h.hooks.afterRead=async file=>{
+   if(file===draft.uri.fsPath){h.hooks.afterRead=undefined;hit();await pending;}
+  };
+  await draft.save();
+  await reading;
+  fs.writeFileSync(draft.uri.fsPath,'external');
+ };
+ await h.commands.run('test');
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause(cmd,async()=>{
+  assert.notEqual(previous,state.review);
+  release();
+  await previous.settled();
+ });
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')));
+ assert(started());
+});
+
 test('pinned launch cannot enter a replacement during process creation',async t=>{
  const f=await fixture(t,"print(open('src/demo.mgn').read())",directory=>{
   const script=path.join(directory,'runtime/supervisor.py');
@@ -2241,9 +2374,10 @@ for(const command of ['run','test','build'])for(const code of ['ENOTDIR','ENOSPC
  assert.match(h.messages.join('')+h.errors.join(''),/monitor|root|cancelled/i);
 });
 
-for(const mode of ['ENOENT','ENOSPC','move','alias','namesake'])
- test('review root event, '+mode,async t=>{
- const h=await commandFixture(t,'saveCheck'),root=h.f.root,alias=mode==='alias'&&h.alias();
+for(const mode of ['ENOENT','ENOSPC','move','parent','parent namesake','alias','namesake'])
+for(const early of mode.startsWith('E')?[false]:[true,false])
+ test('review root event, '+mode+' early='+early,async t=>{
+ const h=await commandFixture(t,'saveCheck',undefined,true),root=h.f.root,alias=mode==='alias'&&h.alias();
  const state=await priorBuild(h),before=fs.statSync(h.output).ino,draft=h.edit(sourceName,'draft');
  let registered=false;
  h.hooks.watch=(dir,...args)=>{
@@ -2254,18 +2388,23 @@ for(const mode of ['ENOENT','ENOSPC','move','alias','namesake'])
   return fs.watch(dir,...args);
  };
  await h.pause('build',async()=>{
-  fs.mkdirSync(path.join(root,'src/generated'));
-  h.hooks.created('src/generated',root);
-  await state.settled();
-  assert(registered);
-  if(mode==='move'||alias){
-   const target=alias||root;
+  if(!early){
+   fs.mkdirSync(path.join(root,'src/generated'));
+   h.hooks.created('src/generated',root);
+   await state.settled();
+   assert(registered);
+  }
+  if(mode==='move'||mode==='parent'||alias){
+   const target=mode==='parent'?path.dirname(root):alias||root;
    fs.renameSync(target,target+'.away');fs.renameSync(target+'.away',target);
   }
-  if(mode==='namesake')fs.writeFileSync(path.join(root,path.basename(root)),'note');
+  if(mode.endsWith('namesake')){
+   const dir=mode==='namesake'?root:path.dirname(root);
+   fs.writeFileSync(path.join(dir,path.basename(dir)),'note');
+  }
   await wait(60);
  },mode.startsWith('E')?/entry changed|cancelled|monitor/i:undefined);
- const valid=mode==='namesake';
+ const valid=mode.endsWith('namesake');
  assert.equal(draft.isDirty,!valid);
  assert.equal(fs.statSync(h.output).ino!==before,valid);
  assert.equal(!!state.history.args.length,valid);
@@ -2375,6 +2514,7 @@ for(const mode of ['replaced','alias','register','error'])test('subscription ver
 for(const mode of ['closed','open','rejoined','unchanged','launch','saveCheck'])test('pending root identity, '+mode,async t=>{
  const phase=mode==='launch'||mode==='saveCheck'?mode:'rename';
  const h=await commandFixture(t,phase),alias=h.alias(),root=h.f.root;
+ omitEntryEvents(h,alias);
  const state=await priorBuild(h),link=await diagnosticLink(h,state,alias);
  const result=h.commands.links.results.get(link.terminal),original=fs.statSync(h.output).ino;
  let ready,resume;
@@ -2529,6 +2669,7 @@ for(const depth of ['','one/','one/two/'])for(const keep of [false,true])
 // Closing the terminal retires navigation, not the already started check.
 for(const mode of ['alias','missing','same'])test('retired terminal root check, '+mode,async t=>{
  const h=await commandFixture(t,'validate'),alias=h.alias(),root=h.f.root;
+ omitEntryEvents(h,alias);
  const state=await priorBuild(h),link=await diagnosticLink(h,state,alias);
  const output=fs.statSync(h.output).ino;
  let observed=false;
@@ -4112,7 +4253,7 @@ test('observed unsafe manifest in the supervisor post-read check',async t=>{
  fs.appendFileSync(path.join(h.f.directory,'runtime/artifacts.py'),`
 original_lstat = os.lstat
 def observe_lstat(name, *args, **kw):
-    if name == ${JSON.stringify(file)} and os.path.exists(name + '.observe'):
+    if isinstance(name, str) and name.endswith('/mognitio.toml') and os.path.exists(name + '.observe'):
         os.unlink(name + '.observe')
         os.rename(name, name + '.away')
         os.symlink(name + '.away', name)

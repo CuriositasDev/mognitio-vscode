@@ -71,6 +71,7 @@ export class ProjectOperation {
   private async inspect(report: Report): Promise<CliIdentity> {
     const {root} = this.project;
     this.guard();
+    this.selection.review.watchLocation();
     await this.state.openDirectory();
     this.guard();
     checkLocation(this.state);
