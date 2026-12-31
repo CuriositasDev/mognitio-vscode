@@ -107,6 +107,7 @@ class SourceWatch:
     def __init__(self, root, libc, selector, send):
         self.send = send
         self.invalidated = None
+        self.root_only = False
         self.root = root
         self.libc = libc
         self.selector = selector
@@ -136,7 +137,7 @@ class SourceWatch:
             self.stream = None
 
     def watch(self, path, initial):
-        if not self.stream or self.error:
+        if not self.stream or self.error or self.root_only:
             return
         fd = self.stream.fileno()
         mask = IN_MODIFY | IN_OPEN | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ONLYDIR | IN_DONT_FOLLOW
@@ -173,9 +174,9 @@ class SourceWatch:
                 self.libc.inotify_rm_watch(self.stream.fileno(), wd)
 
     def invalidate_links(self, reason='inputs'):
-        # Loss of the shared queue also breaks manifest continuity. Escalate
-        # even if a previous observation already invalidated source links.
-        if self.invalidated is None or (self.invalidated == 'inputs' and reason == 'entry'):
+        # A stronger observation must survive both event order and read boundaries.
+        severity = (None, 'inputs', 'entry', 'root')
+        if severity.index(reason) > severity.index(self.invalidated):
             self.send({'type': 'invalidated', 'reason': reason})
             self.invalidated = reason
 
@@ -206,24 +207,31 @@ class SourceWatch:
                         self.changed.add(listing + os.sep)
                 else:
                     break
-                # A positive observation is final for this launch. Do not
-                # accumulate paths for the lifetime of a long-running program.
+                # Stop accumulating source paths after a conclusive change,
+                # but keep the shared root watch until the attempt ends.
                 if self.error or self.manifest_replaced or (self.changed and self.changed != {'mognitio.toml'}):
-                    # A later buffer may already report loss of manifest
-                    # events. Drain only what is queued, even under churn.
+                    # Bound the tail under churn. Even after an error, it may
+                    # include root loss or overflow in a later buffer.
                     queued = ctypes.c_int()
                     fcntl.ioctl(self.stream, termios.FIONREAD, queued)
-                    while queued.value > 0 and not self.error:
+                    while queued.value > 0:
                         tail = self.stream.read(min(queued.value, 65536))
                         if not tail:
                             break
                         queued.value -= len(tail)
                         self.observe(tail, listing)
-                    self.close()
+                    self.pending.clear()
+                    self.root_only = True
+                    break
         except OSError as error:
             self.error = error
+        if self.error:
+            # Failure after registration breaks an existing continuity proof.
+            # An unavailable monitor from the outset has no such history.
+            if self.paths:
+                self.invalidate_links('entry')
             self.close()
-        if self.changed:
+        elif self.changed:
             self.invalidate_links()
         return self.changed
 
@@ -237,12 +245,18 @@ class SourceWatch:
             if wd == -1:  # IN_Q_OVERFLOW covers both sources and the manifest.
                 self.invalidate_links('entry')
                 self.error = ValueError('Input monitor overflow. Select the project and confirm the operation again.')
-                return
+                continue
+            parent, _ = self.paths.get(wd, (None, None))
+            if parent == '.' and mask & (IN_MOVE_SELF | IN_DELETE_SELF | IN_IGNORED):
+                self.invalidate_links('root')
+                self.error = ValueError('The project root changed. Select the project again.')
+                continue
             if mask & IN_IGNORED:
                 self.paths.pop(wd, None)
                 continue
-            parent, _ = self.paths.get(wd, (None, None))
-            if parent is None or (mask & IN_OPEN and not (self.compiling and name and mask & IN_ISDIR)):
+            if parent is None or (self.root_only and parent != '.'):
+                continue
+            if mask & IN_OPEN and not (self.compiling and name and mask & IN_ISDIR):
                 continue
             if not name:
                 self.changed.add(parent + os.sep)
@@ -959,7 +973,7 @@ class Supervisor:
         changed_paths.extend(monitor.poll())
         if 'mognitio.toml' in monitor.changed:
             self.check_entry(self.expected_entry)
-        if monitor.error and (command == 'build' or monitor.invalidated == 'entry'):
+        if monitor.error and (command == 'build' or monitor.invalidated in ('entry', 'root')):
             return {'status': 'cancelled', 'error': str(monitor.error), 'outputComplete': True}
         if not approved or changed_paths:
             return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,

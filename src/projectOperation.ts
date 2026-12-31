@@ -3,10 +3,10 @@ import {randomUUID} from 'node:crypto';
 import type {ProjectCommands} from './projectCommands';
 import {listInputs, sameInputs, type Entry, type Project} from './projectContext';
 import type {ProjectState} from './projectHistory';
-import {documents} from './projectInputs';
+import {checkLocation, documents} from './projectInputs';
 import {argumentsForRun, confirmCommand, destination, type Destination, folders, titleOf} from './projectPrompts';
 import {BuildPublication} from './projectPublication';
-import {Cancelled, checkLocation, dirtyInputs, initialInputs, prepareInputs, saveReport} from './projectSave';
+import {Cancelled, dirtyInputs, initialInputs, prepareInputs, saveReport} from './projectSave';
 import {ProjectSupervisor, type CliIdentity, type ExecutionResult, type ProjectCommand, WorkspaceFolderError} from './projectSupervisor';
 import {ProjectTerminal} from './projectTerminal';
 
@@ -191,15 +191,20 @@ export class ProjectOperation {
       if (diskChanged) throw new Error(reason);
       return this.destination(approval,report);
     };
-    const execution = supervisor.execute({workspaceFolders,output,expectedEntry:entry,command,args,inputs:snapshot.files},{
+    const execution: Promise<ExecutionResult> = supervisor.execute({workspaceFolders,output,expectedEntry:entry,command,args,inputs:snapshot.files},{
       beforeLaunch: () => {
         this.check(approval);
         checkLocation(state);
         // A pending check blocks launch, but may complete without finding a change.
-        if (review.checking) return false;
+        if (state.observing || review.checking) return false;
         inputsChanged = review.changed || tracking.changed || state.revision !== prepared || dirtyInputs(state).length > 0;
         const allowed = snapshot.current() && !inputsChanged;
         publishing = allowed && !!output;
+        // Only now has the supervisor subscribed and checked the snapshot.
+        if (publishing) {
+          const finish = () => {tracking.build = undefined;};
+          tracking.build = {done:execution.then(finish,finish),hasDirectory:snapshot.hasDirectory};
+        }
         return allowed;
       },
       started: () => {
@@ -219,10 +224,6 @@ export class ProjectOperation {
         return !state.observing && !this.source.token.isCancellationRequested;
       }
     });
-    if (output) {
-      const finish = () => {tracking.build = undefined;};
-      tracking.build = {done:execution.then(finish,finish),hasDirectory:snapshot.hasDirectory};
-    }
     const result = await execution;
     if (result.status === 'retry' && result.workspaceFolder && !this.removed(result.workspaceFolder,membership,workspaceFolders)) {
       throw new Error(result.error ?? 'Cannot verify a workspace folder.');

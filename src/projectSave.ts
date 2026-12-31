@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type {ProjectState} from './projectHistory';
-import {documents, verifiedSave} from './projectInputs';
-import {InputsChanged, inspectInputs, sameRoot, listInputs, matchesInput, relativeInput, sameInputs, snapshot, type Inputs} from './projectContext';
+import {checkLocation, documents, verifiedSave} from './projectInputs';
+import {InputsChanged, inspectInputs, listInputs, matchesInput, relativeInput, sameInputs, snapshot, type Inputs} from './projectContext';
 
 export class Cancelled extends Error {
   constructor() {super('Operation cancelled.');}
@@ -47,16 +47,6 @@ export async function initialInputs(state: ProjectState, guard: () => void) {
     try {return (await inspectInputs(state.project.root,state,{listed:state.review?.listed})).stamps;}
     catch (error) {if (!retryScan(state,error,attempt)) throw error;}
   }
-}
-
-// VS Code saves via the original URI, which may go through a workspace alias.
-// Do the final path checks in the same extension-host turn as the request.
-export function checkLocation(state: ProjectState): void {
-  const {project} = state;
-  if (sameRoot(project)) return;
-  if (state.lostRoot) state.lostRoot(project);
-  else state.history.forget();
-  throw new Error('The selected project changed. Select the project again.');
 }
 
 function checkSaveTarget(state: ProjectState, item: Item, expected: string): void {

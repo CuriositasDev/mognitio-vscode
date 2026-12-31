@@ -2097,6 +2097,194 @@ for(const op of ['build','test'])test('nested watch handoff, '+op,async t=>{
  }
 });
 
+for(const mode of ['replaced','alias','register','error'])test('subscription verifies root, '+mode,async t=>{
+ const h=await commandFixture(t,'saveCheck'),root=h.f.root;
+ const alias=mode==='alias'?h.alias():undefined,state=await priorBuild(h);
+ const draft=h.edit(sourceName,'draft'),original=fs.statSync(h.output).ino;
+ const away=path.join(h.f.directory,'original'),other=path.join(h.f.directory,'replacement');
+ for(const folder of [root,other])fs.mkdirSync(path.join(folder,'src/generated'),{recursive:true});
+ const replace=()=>{fs.renameSync(root,away);fs.renameSync(other,root);};
+ let watcher;
+ h.hooks.watch=(dir,...args)=>{
+  const current=fs.watch(dir,...args);
+  if(dir===root){
+   watcher=current;
+   if(mode==='register')replace();
+  }
+  return current;
+ };
+ await h.pause('build',async()=>{
+  if(mode==='replaced')replace();
+  if(alias)retarget(alias,other);
+  try{
+   h.hooks.created('src/generated',root);
+   await state.settled();
+   if(mode==='error')watcher.emit('error',Error('Watch failed'));
+  }finally{
+   if(alias)retarget(alias,root);
+   if(fs.existsSync(away)){fs.renameSync(root,other);fs.renameSync(away,root);}
+  }
+ },mode==='error'?/entry changed/:undefined);
+ assert(draft.isDirty);
+ assert.equal(fs.statSync(h.output).ino,original);
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+});
+
+for(const mode of ['closed','open','rejoined','unchanged','launch','saveCheck'])test('pending root identity, '+mode,async t=>{
+ const phase=mode==='launch'||mode==='saveCheck'?mode:'rename';
+ const h=await commandFixture(t,phase),alias=h.alias(),root=h.f.root;
+ const state=await priorBuild(h),link=await diagnosticLink(h,state,alias);
+ const result=h.commands.links.results.get(link.terminal),original=fs.statSync(h.output).ino;
+ let ready,resume;
+ const started=new Promise(resolve=>{ready=resolve;});
+ const gate=new Promise(resolve=>{resume=resolve;});
+ t.after(resume);
+ const inspect=async()=>{
+  if(mode!=='unchanged')retarget(alias,h.f.directory);
+  h.hooks.resolved=async name=>{
+   if(name===alias){h.hooks.resolved=undefined;ready();await gate;}
+  };
+  h.notify(sourceName);
+  await started;
+  retarget(alias,root);
+  if(mode==='closed')h.commands.links.close(link.terminal);
+ };
+ if(mode==='rejoined'){
+  await inspect();
+  h.removeFolder(0);h.addFolder(alias);
+  fs.renameSync(h.output,h.output+'.old');
+  h.messages.length=0;
+  h.hooks.prompt=async(title,action)=>{
+   if(title.startsWith('Confirm ')){resume();await result.pending;}
+   return action;
+  };
+  await h.commands.run('build');
+  assert(fs.existsSync(h.output));
+  assert.match(h.messages.join(''),/Built /);
+ }else{
+  let released=false;
+  // Only the real path is dirty. Do not send the edit to the old terminal.
+  if(phase==='saveCheck')h.workspace.textDocuments.push({
+   uri:{scheme:'file',fsPath:path.join(root,sourceName)},isDirty:true,isClosed:false,version:2,
+   getText:()=>'draft',async save(){this.isDirty=false;fs.writeFileSync(this.uri.fsPath,'draft');return true;}
+  });
+  await h.pause('build',async()=>{
+   await inspect();
+   setTimeout(()=>{released=true;resume();},150);
+  });
+  assert(released,'operation finished before the root observation');
+  if(phase==='saveCheck')assert(h.workspace.textDocuments[0].isDirty);
+  await result.pending;
+  assert.equal(fs.statSync(h.output).ino===original,mode!=='unchanged');
+  if(mode!=='unchanged')assert.deepEqual(state.history.args,[]);
+ }
+});
+
+for(const phase of ['preflight','monitor'])test('diagnostic scan before native handoff, '+phase,async t=>{
+ const h=await commandFixture(t,phase),root=h.f.root,state=await priorBuild(h);
+ const link=await diagnosticLink(h,state,root),before=fs.statSync(h.output).ino;
+ const dir=path.join(root,'src/generated'),file=path.join(dir,'extra.mgn');
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('build',async()=>{
+  fs.mkdirSync(dir);fs.writeFileSync(file,'temporary');
+  h.notify(sourceName);
+  await h.commands.links.results.get(link.terminal).pending;
+  fs.unlinkSync(file);fs.rmdirSync(dir);
+ });
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert.match(h.details.at(-1),/Temporary: src\/generated\/extra\.mgn/);
+ assert(state.history.previous(h.output));
+});
+
+for(const [op,phase] of [['run','approved'],['build','approved'],['build','rename'],['build','build']])
+ test('native root move, '+op+' '+phase,async t=>{
+ const h=await commandFixture(t,phase),root=h.f.root,state=await priorBuild(h);
+ const before=fs.statSync(h.output).ino,other=path.join(h.f.directory,'aside');
+ await h.pause(op,async()=>{
+  if(phase==='build'){
+   const extra=path.join(root,'src/temporary.mgn');
+   fs.writeFileSync(extra,'transient');fs.unlinkSync(extra);
+   for(let i=0;i<100&&!state.executing.changed;i++)await wait(5);
+   assert(state.executing.changed);
+  }
+  fs.renameSync(root,other);fs.mkdirSync(root);fs.rmdirSync(root);fs.renameSync(other,root);
+ });
+ assert(!fs.existsSync(path.join(root,'started')));
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+});
+
+for(const overflow of [false,true])test('native registration loss during launch, overflow='+overflow,async t=>{
+ const h=await commandFixture(t,'launch'),root=h.f.root,state=await priorBuild(h);
+ const script=path.join(h.f.directory,'runtime/supervisor.py');
+ const call='self.libc.inotify_add_watch(fd, os.fsencode(path), mask)';
+ const code=fs.readFileSync(script,'utf8');
+ assert(code.includes(call));
+ fs.writeFileSync(script,code.replace(call,"-1 if path.endswith('/fail') else "+call));
+ const limit=Number(fs.readFileSync('/proc/sys/fs/inotify/max_queued_events','utf8'));
+ const files=['left','right'].map(name=>path.join(root,name));
+ for(const file of files)fs.writeFileSync(file,'');
+ await h.pause('run',()=>{
+  fs.mkdirSync(path.join(root,'src/fail'));
+  if(overflow)for(let i=0;i<=limit;i++)fs.closeSync(fs.openSync(files[i%2],'r'));
+ },overflow?/overflow/i:/monitor/i);
+ assert(!fs.existsSync(path.join(root,'started')));
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+});
+
+for(const when of ['before','after'])test('diagnostic missing sibling cutoff, '+when,async t=>{
+ const h=await commandFixture(t,'validate'),state=await priorBuild(h),root=h.f.root;
+ const link=await diagnosticLink(h,state,root),file=path.join(root,sourceName);
+ const missing=path.join(root,'src',when==='before'?'aaa.mgn':'zzz.mgn');
+ fs.writeFileSync(missing,'temporary');
+ let resume,ready;
+ const gate=new Promise(resolve=>{resume=resolve;});
+ const started=new Promise(resolve=>{ready=resolve;});
+ t.after(resume);
+ h.hooks.lstat=async(name,...args)=>{
+  if(name===missing)fs.unlinkSync(missing);
+  if(name===file){h.hooks.lstat=undefined;ready();await gate;}
+  return fs.promises.lstat(name,...args);
+ };
+ const click=h.hooks.provider.handleTerminalLink(link);
+ await started;
+ if(when==='after')fs.unlinkSync(missing);
+ h.hooks.resolved=async name=>{
+  if(name!==file)return;
+  h.hooks.resolved=undefined;
+  resume();await click;
+ };
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.commands.run('test');
+ assert.deepEqual(h.errors,[]);
+ assert(!h.hooks.resolved);
+ assert.equal(fs.existsSync(path.join(root,'started')),when==='before');
+ if(when==='after')assert.match(h.details.at(-1),/Temporary: src\/zzz\.mgn/);
+});
+
+for(const depth of ['','one/','one/two/'])for(const keep of [false,true])
+ test('initial subtree change, '+depth+'keep='+keep,async t=>{
+ const h=await commandFixture(t,'validate'),root=h.f.root;
+ const name='src/generated/'+depth+'child.mgn',file=path.join(root,name);
+ h.hooks.enumerate=dir=>{
+  if(dir!==path.join(root,'src'))return;
+  h.hooks.enumerate=undefined;
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  h.hooks.created('src/generated',root);
+  fs.writeFileSync(file,'content');
+  h.notify(name);
+  if(!keep)fs.unlinkSync(file);
+ };
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.commands.run('test');
+ assert.deepEqual(h.errors,[]);
+ assert(!fs.existsSync(path.join(root,'started')));
+ assert(h.details.at(-1).includes((keep?'Added':'Temporary')+': '+name),h.details.at(-1));
+});
+
 // Closing the terminal retires navigation, not the already started check.
 for(const mode of ['alias','missing','same'])test('retired terminal root check, '+mode,async t=>{
  const h=await commandFixture(t,'validate'),alias=h.alias(),root=h.f.root;
@@ -2204,9 +2392,9 @@ for(const mode of ['source','note'])test('Run verification history, '+mode,async
  assert.equal(!!result?.rows.size,mode==='note');
 });
 
-for(const restored of [false,true])test('initial missing child, restored='+restored,async t=>{
+for(const depth of ['','nested/','nested/deeper/'])for(const restored of [false,true])test('initial missing child, '+depth+'restored='+restored,async t=>{
  const h=await commandFixture(t,'validate'),root=h.f.root,src=path.join(root,'src');
- const dir=path.join(src,'generated'),file=path.join(dir,'extra.mgn');
+ const dir=path.join(src,'generated'),file=path.join(dir,depth,'extra.mgn');
  let changed=false,release,paused=false;
  const gate=new Promise(resolve=>{release=resolve;});
  t.after(release);
@@ -2214,7 +2402,7 @@ for(const restored of [false,true])test('initial missing child, restored='+resto
  h.hooks.enumerate=async name=>{
   if(name!==src)return;
   h.hooks.enumerate=undefined;
-  fs.mkdirSync(dir);fs.writeFileSync(file,'temporary');
+  fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,'temporary');
   // Let the initial listing overtake the new folder's own watcher.
   h.hooks.lstat=async (target,...args)=>{
    if(target===dir&&!paused){paused=true;await gate;}
@@ -2232,7 +2420,7 @@ for(const restored of [false,true])test('initial missing child, restored='+resto
  assert.deepEqual(h.errors,[]);
  assert(changed);
  assert(!fs.existsSync(path.join(root,'started')));
- assert.match(h.details.at(-1),restored?/Added: src\/generated\/extra\.mgn/:/Temporary: src\/generated\/extra\.mgn/);
+ assert(h.details.at(-1).includes((restored?'Added':'Temporary')+': src/generated/'+depth+'extra.mgn'),h.details.at(-1));
 });
 
 for(const mode of ['realpath','failed close'])test('diagnostic observation boundary, '+mode,async t=>{
@@ -2439,7 +2627,7 @@ for(const change of ['edited','added','removed','later','interrupted'])test('dia
 
 // The parent is already watched, but its first listing has not happened.
 // The child may disappear entirely before we can subscribe to it.
-for(const mode of ['build','test','notes','linked notes','resized notes','clicked notes','delayed notes'])test('unlisted child directory, '+mode,async t=>{
+for(const mode of ['build','test','notes','linked notes','resized notes','clicked notes','delayed notes','closed notes'])test('unlisted child directory, '+mode,async t=>{
  const h=await commandFixture(t,'build'),state=await priorBuild(h);
  const root=h.f.root,before=fs.statSync(h.output).ino;
  const script=path.join(h.f.directory,'runtime/supervisor.py'),cli=path.join(h.f.directory,'cli');
@@ -2485,9 +2673,16 @@ for(const mode of ['build','test','notes','linked notes','resized notes','clicke
    click=h.hooks.provider.handleTerminalLink(link);
    await wait(80);
   }
-  if(mode==='delayed notes')h.notify(sourceName);
+  if(mode==='closed notes')h.hooks.resolved=name=>{
+   if(name===path.join(root,'src/new')){
+    h.hooks.resolved=undefined;
+    h.commands.links.close(link.terminal);
+   }
+  };
+  if(mode==='delayed notes'||mode==='closed notes')h.notify(sourceName);
   for(const result of h.commands.links.results.values())await result.pending;
   await state.settled();
+  if(mode==='closed notes')assert(!h.hooks.resolved);
   fs.writeFileSync(path.join(root,'listed'),'');
  });
  else{
