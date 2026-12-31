@@ -18,6 +18,9 @@ interface Result {
   reason?: string; timer?: ReturnType<typeof setTimeout>;
 }
 type Membership = Pick<Result,'root'|'workspaceRoot'|'rootIdentity'>;
+function membership({root,workspaceRoot,rootIdentity}: Membership): Membership {
+  return {root,workspaceRoot,rootIdentity};
+}
 interface Link extends vscode.TerminalLink {terminal: vscode.Terminal; key: string; generation: number}
 const editorText = (bytes: Buffer) => new TextDecoder('utf-8', {fatal: true}).decode(bytes);
 
@@ -103,10 +106,8 @@ export class ProjectLinks implements vscode.Disposable {
     this.loseMembership(state, 'The project manifest was removed or replaced.', 'manifest');
   }
 
-  private tracking({root,workspaceRoot,rootIdentity}: Result): ManifestTracking {
-    // An in-flight check owns its membership until the read completes,
-    // even when closing the result terminal releases all link data.
-    const state = {root,workspaceRoot,rootIdentity};
+  private tracking(result: Result): ManifestTracking {
+    const state = membership(result);
     return {
       observeInput:this.observeInput,
       observeDirectory:(dir,entries) => this.observer(state)?.observeDirectory?.(dir,entries),
@@ -139,14 +140,14 @@ export class ProjectLinks implements vscode.Disposable {
 
   private readInput(state: Result, root: string, name: string): Promise<Input> {
     const tracking = this.tracking(state);
-    let evidence: SourceRead | undefined;
-    tracking.observeSource = value => {evidence = value;};
+    let evidence: SourceRead | undefined, finished = false;
+    tracking.observeSource = value => {evidence = value; finished = true;};
     const read = this.loadInput(root,name,tracking);
     if (name === manifest) return read;
-    // The final stat ends observation. Closing a descriptor may finish
-    // in a later command, but supplies no evidence about that command.
+    // Success and failure both precede close. Cleanup can finish in a
+    // later command but supplies no observation about that command.
     return this.share(state,read,project => {
-      if (!evidence) project.observeRead(name,read.then(() => evidence,() => evidence));
+      if (!finished) project.observeRead(name,read.then(() => evidence,() => evidence));
     });
   }
 
@@ -215,36 +216,45 @@ export class ProjectLinks implements vscode.Disposable {
 
   private async checkProject(state: Result): Promise<boolean> {
     if (!this.current(state) || !state.root || !state.workspaceRoot) return false;
-    const root = state.root, workspaceRoot = state.workspaceRoot, expected = state.rootIdentity;
+    // Closing a terminal ends further reads, not the observation already in flight.
+    const owner = membership(state);
+    const {root,workspaceRoot,rootIdentity:expected} = state;
     try {
       const rootStat = await fs.lstat(root, {bigint: true});
+      if (!rootStat.isDirectory() || keyOf(rootStat) !== expected) throw Error('Changed launch root');
       if (!this.current(state)) return false;
-      if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || keyOf(rootStat) !== expected ||
-          await fs.realpath(root) !== root) throw Error('Changed launch root');
+      if (await fs.realpath(root) !== root) throw Error('Changed launch root');
       if (!this.current(state)) return false;
       // A document with the workspace URI is reusable only while that alias still
       // belongs to the launched project, even when another project has equal bytes.
-      const resolved = await fs.realpath(workspaceRoot);
+      if (await fs.realpath(workspaceRoot) !== root) throw Error('Changed workspace alias');
       if (!this.current(state)) return false;
-      if (resolved !== root) throw Error('Changed workspace alias');
       const workspaceStat = await fs.stat(workspaceRoot, {bigint: true});
-      if (!this.current(state)) return false;
       if (!workspaceStat.isDirectory() || keyOf(workspaceStat) !== expected) throw Error('Changed workspace project');
+      if (!this.current(state)) return false;
       // The same root may have become ineligible without changing identity.
       this.checkWorkspace?.();
       return this.current(state);
     } catch {
-      if (this.current(state)) this.loseMembership(state, 'The project root or workspace alias no longer matches this result.');
+      this.loseMembership(owner, 'The project root or workspace alias no longer matches this result.');
       return false;
     }
   }
 
-  private async check(state: Result): Promise<boolean> {
+  private async check(state: Result, requireComplete = false): Promise<boolean> {
     if (!this.current(state) || !state.root || !state.inputs) return false;
     try {
       const root = state.root;
       if (!await this.checkProject(state)) return false;
-      const scan = new InputScan();
+      // Opening a newly arrived directory can look like compiler access
+      // before the native watch is ready. Check known inputs immediately.
+      let deferred: Promise<void> | undefined;
+      const scan = new InputScan('src',(name,key) => {
+        const build = this.observer(state)?.executing?.build;
+        if (!build || build.hasDirectory(name,key)) return true;
+        deferred = build.done;
+        return false;
+      });
       const listing = listInputs(root,this.tracking(state),scan);
       const names = await this.share(state,listing,project => project.observeSources(listing,{scan}));
       if (!state.inputs || names.size !== state.inputs.length || state.inputs.some(i => !names.has(i.name))) {
@@ -263,6 +273,12 @@ export class ProjectLinks implements vscode.Disposable {
         const name = relativeInput({root,folder:state.workspaceRoot!},document.uri.fsPath);
         const record = name && records.get(name);
         if (record && this.documentChanged(state,record,document)) throw Error('Changed document');
+      }
+      // Background notifications must not hold up the Build. Navigation
+      // and redraw always require a complete, fresh listing.
+      if (deferred && requireComplete) {
+        await deferred;
+        return this.check(state,true);
       }
       return await this.checkProject(state);
     } catch {await this.inputFailure(state, 'The project inputs no longer match this result.'); return false;}
@@ -286,6 +302,9 @@ export class ProjectLinks implements vscode.Disposable {
     if (root === undefined || folder === undefined || key === undefined) return;
     const siblings = [...this.results.values()].filter(result =>
       result.root === root && result.workspaceRoot === folder && result.rootIdentity === key);
+    // A concurrent check may already have retired the whole membership.
+    // A closed terminal alone still has to notify a live project.
+    if (!siblings.length && !this.observer(state)) return;
     // Retire the whole membership before handing control back to the host.
     for (const sibling of siblings) this.retire(sibling, reason);
     try {this.onMembershipLost?.(root, folder, key, cause === 'manifest' ? reason : undefined);}
@@ -300,7 +319,7 @@ export class ProjectLinks implements vscode.Disposable {
       if (!this.current(state) || state.generation !== generation) return;
       if (pending !== state.pending) continue;
       const revision = state.revision;
-      if (!await this.check(state) || !this.current(state) || state.generation !== generation) return;
+      if (!await this.check(state,true) || !this.current(state) || state.generation !== generation) return;
       if (pending !== state.pending || revision !== state.revision) continue;
       if (verify && !verify()) {
         this.retire(state, 'The document no longer matches this result.'); return;
@@ -325,10 +344,7 @@ export class ProjectLinks implements vscode.Disposable {
     state.timer = setTimeout(() => {
       state.timer = undefined;
       const generation = state.generation;
-      // A resize must not traverse a new subtree while the compiler's
-      // access to its contents is being monitored. Revalidate afterwards.
-      const build = this.observer(state)?.executing?.build;
-      void Promise.resolve(build).then(() => this.guarded(state, generation, () => this.render(state)))
+      void this.guarded(state, generation, () => this.render(state))
         .catch(() => this.inputFailure(state, 'The compiler inputs could not be verified.'));
     }, 25);
   }

@@ -85,6 +85,7 @@ export class ProjectOperation {
     this.guard();
     if (pending) throw new Error(pending);
     this.supervisor = new ProjectSupervisor(this.host.extensionPath,root,this.id,reason => {
+      if (this.state.executing) this.state.executing.changed = true;
       if (reason === 'inputs') {
         const {folder,key} = this.project;
         this.host.resultLinks().invalidate(root,folder,key,'The compiler inputs changed.');
@@ -218,7 +219,10 @@ export class ProjectOperation {
         return !state.observing && !this.source.token.isCancellationRequested;
       }
     });
-    if (output) tracking.build = execution.then(() => {},() => {});
+    if (output) {
+      const finish = () => {tracking.build = undefined;};
+      tracking.build = {done:execution.then(finish,finish),hasDirectory:snapshot.hasDirectory};
+    }
     const result = await execution;
     if (result.status === 'retry' && result.workspaceFolder && !this.removed(result.workspaceFolder,membership,workspaceFolders)) {
       throw new Error(result.error ?? 'Cannot verify a workspace folder.');
