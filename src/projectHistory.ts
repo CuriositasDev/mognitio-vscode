@@ -84,6 +84,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   executing?: {
     stamps: Map<string,string>, changed: boolean, diskChanged?: () => void,
     build?: {done: Promise<void>; hasDirectory: Inputs['hasDirectory']};
+    revokeLaunch?: () => void,
     observing?: (pending: boolean) => void,
     manifestChanged?: (entry: Entry | undefined) => void
   };
@@ -162,41 +163,48 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     const {review} = this;
     if (!review) return;
     try {if (!lstatSync(file,{throwIfNoEntry:false})?.isDirectory()) return;} catch { /* Verify below. */ }
-    const scan = inspectInputs(this.project.root,this,{subtree:name,directory:review.watchDirectory});
-    this.observeSources(scan.then(result => result.stamps),{subtree:name});
+    // Record the listing itself. A later failed stat or unreadable child
+    // does not erase names already seen, or imply anything about siblings.
+    const scan = inspectInputs(this.project.root,{
+      observeInput:this.observeInput,
+      observeDirectory:(dir,entries) => {
+        for (const child of entries) {
+          if (child.isFile() && child.name.endsWith('.mgn')) review.record(path.join(dir,child.name),undefined,false);
+        }
+      }
+    },{subtree:name,directory:review.watchDirectory});
+    this.trackSources(scan.then(result => result.stamps.size > 0,() => {
+      review.record(name + path.sep);
+      return true;
+    }));
   }
 
   // An earlier terminal may inspect the disk during a newer operation. Use
   // the active operation's baseline, never the contents of the old result.
-  observeSources(inputs: Promise<Map<string,string>>, options: {subtree?: string; scan?: InputScan}): void {
-    const {subtree} = options;
+  observeSources(inputs: Promise<Map<string,string>>, scan: InputScan): void {
     const {review,executing} = this;
     if (!review && !executing) return;
-    const remaining = options.scan?.remaining();
-    const compare = !subtree && review?.beginScan(remaining);
-    const scan = inputs.then(stamps => {
-      if (subtree) {
-        for (const input of stamps.keys()) review?.record(input,undefined,false);
-        return stamps.size > 0;
-      }
-      if (compare) compare(stamps);
+    const remaining = scan.remaining();
+    const compare = review?.beginScan(remaining);
+    this.trackSources(inputs.then(stamps => {
+      compare?.(stamps);
       // Manifest reads already go through the shared entry observer.
       if (executing) {
         for (const name of changedPaths(executing.stamps,stamps)) if (name !== manifest) return true;
       }
       return false;
     }, error => {
-      if (!subtree && error instanceof InputsChanged) review?.interrupted(error,remaining);
-      else review?.record((subtree ?? 'src') + path.sep);
+      if (error instanceof InputsChanged) review?.interrupted(error,remaining);
+      else review?.record('src' + path.sep);
       return true;
-    });
-    this.trackSources(scan);
+    }));
   }
 
   // A file can be replaced after a diagnostic listing, even during the read.
   observeRead(name: string, read: Promise<SourceRead | undefined>): void {
     const {review,executing} = this;
-    if (name === manifest || (!review && !executing)) return;
+    if (name === manifest) {this.track(read); return;}
+    if (!review && !executing) return;
     const compare = review?.beginRead(name);
     this.trackSources(read.then(value => {
       compare?.(value);

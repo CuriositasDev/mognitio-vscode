@@ -94,8 +94,8 @@ export class ProjectSupervisor {
     }
   }
 
-  inspectCli(cliPath: string, workspaceFolders: string[]): Promise<CliIdentity> {
-    return this.request('inspect', {cliPath, workspaceFolders});
+  inspectCli(cliPath: string, workspaceFolders: string[], project?: {folder:string; key:string}): Promise<CliIdentity> {
+    return this.request('inspect', {cliPath, workspaceFolders, folder:project?.folder, rootKey:project?.key});
   }
 
   validate(options: SupervisorValidation): Promise<{output?: unknown}> {
@@ -134,6 +134,8 @@ export class ProjectSupervisor {
   protect(added: (ProtectedFolder & {selected: boolean})[], workspaceFolders: string[]): Promise<{warning?: string}> {
     return this.request('protect', {added,workspaceFolders});
   }
+
+  revokeLaunch(): Promise<void> {return this.request('revokeLaunch', {});}
 
   observing(pending: boolean): Promise<void> {
     return this.request('observing', {pending});
