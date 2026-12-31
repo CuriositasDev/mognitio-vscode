@@ -271,15 +271,22 @@ function pendingParent(name: string, pending?: ReadonlySet<string>): boolean {
   return false;
 }
 
+export type ScanScope = (name: string, observation: 'stamp' | 'missing' | 'absence') => boolean;
+
 export class InputScan {
   readonly stamps = new Map<string,string>();
   readonly unvisited: Set<string>;
+  readonly missing = new Set<string>();
   constructor(subtree = 'src', readonly visit?: Inputs['hasDirectory']) {this.unvisited = new Set([subtree]);}
 
-  remaining() {
-    if (!this.stamps.size) return;
-    const seen = new Set(this.stamps.keys()), pending = new Set(this.unvisited);
-    return (name: string, present: boolean) => present ? !seen.has(name) : pendingParent(name,pending);
+  remaining(): ScanScope | undefined {
+    if (!this.stamps.size && !this.missing.size) return;
+    const seen = new Set(this.stamps.keys()), pending = new Set(this.unvisited), missing = new Set(this.missing);
+    // A failed lookup, just like a stat, belongs to the turn it completed.
+    return (name,observation) => {
+      if (observation === 'missing') return !missing.has(name);
+      return observation === 'stamp' ? !seen.has(name) : pendingParent(name,pending);
+    };
   }
 }
 
@@ -354,6 +361,7 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
       catch (error) {
         if (!missing(error)) throw error;
         stamps.delete(child);
+        options.scan?.missing.add(child);
         removed.push(child);
       }
     }

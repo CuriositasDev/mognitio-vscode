@@ -5,7 +5,8 @@ import {ProjectState} from './projectHistory';
 import {ProjectLinks} from './projectLinks';
 import {ProjectOperation} from './projectOperation';
 import {folders, type LanguageServer, selectProject, titleOf} from './projectPrompts';
-import {Cancelled, checkLocation} from './projectSave';
+import {Cancelled} from './projectSave';
+import {checkLocation} from './projectInputs';
 import type {ProjectCommand} from './projectSupervisor';
 
 function checkEnvironment(): void {
@@ -20,7 +21,7 @@ function checkEnvironment(): void {
 export class ProjectCommands {
   // Keep the last observed root for each open folder, even when only a
   // diagnostic terminal remains and the heavier ProjectState was released.
-  private roots = new Map<string,Project>();
+  private roots = new Map<string,Project & {membership: symbol}>();
   private states = new Map<string,ProjectState>();
   private active = new Map<string,ProjectOperation>();
   private links?: ProjectLinks;
@@ -56,8 +57,11 @@ export class ProjectCommands {
       if (current?.key !== prior.key || current.root !== prior.root) this.lostRoot(prior);
       else if (current.source === prior.source && current.sourceKey === prior.sourceKey) return prior;
     }
-    if (current) this.roots.set(folder,current);
-    return current;
+    if (!current) return;
+    // A source-tree change can refresh a project without rejoining the workspace.
+    const project = {...current,membership:this.roots.get(folder)?.membership ?? Symbol()};
+    this.roots.set(folder,project);
+    return project;
   };
 
   private excluded = ({project,message}: Exclusion): void => {
@@ -96,7 +100,8 @@ export class ProjectCommands {
 
   resultLinks(): ProjectLinks {
     return this.links ??= new ProjectLinks((root,folder,key,failure) => this.lostRoot({root,folder,key},failure),
-      (folder,key) => this.observerFor(folder,key), () => this.inspectWorkspace(), this.observeInput);
+      (folder,key) => this.observerFor(folder,key), () => this.inspectWorkspace(), this.observeInput,
+      folder => this.roots.get(folder)?.membership);
   }
 
   checkWorkspace(project: Project): void {

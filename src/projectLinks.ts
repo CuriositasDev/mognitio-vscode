@@ -14,12 +14,12 @@ interface Result {
   terminal: vscode.Terminal; id: string; generation: number; root?: string; rootIdentity?: string;
   inputs?: Input[]; targets?: Target[]; rows: Map<string, Row>; watchers: vscode.Disposable[];
   valid?: () => boolean; write?: (text: string) => void; cols?: number; ascii: boolean;
-  workspaceRoot?: string; pending?: Promise<void>; inputNames: Set<string>; revision: number;
+  workspaceRoot?: string; membership?: symbol; pending?: Promise<void>; inputNames: Set<string>; revision: number;
   reason?: string; timer?: ReturnType<typeof setTimeout>;
 }
-type Membership = Pick<Result,'root'|'workspaceRoot'|'rootIdentity'>;
-function membership({root,workspaceRoot,rootIdentity}: Membership): Membership {
-  return {root,workspaceRoot,rootIdentity};
+type Membership = Pick<Result,'root'|'workspaceRoot'|'rootIdentity'|'membership'>;
+function membership({root,workspaceRoot,rootIdentity,membership}: Membership): Membership {
+  return {root,workspaceRoot,rootIdentity,membership};
 }
 interface Link extends vscode.TerminalLink {terminal: vscode.Terminal; key: string; generation: number}
 const editorText = (bytes: Buffer) => new TextDecoder('utf-8', {fatal: true}).decode(bytes);
@@ -33,7 +33,8 @@ export class ProjectLinks implements vscode.Disposable {
   constructor(private readonly onMembershipLost?: (root: string, folder: string, key: string, failure?: string) => void,
               private readonly observerFor?: (folder: string, key: string) => ProjectState | undefined,
               private readonly checkWorkspace?: () => void,
-              private readonly observeInput?: (key: string) => void) {
+              private readonly observeInput?: (key: string) => void,
+              private readonly membershipFor?: (folder: string) => symbol | undefined) {
     const provider: vscode.TerminalLinkProvider<Link> = {
       provideTerminalLinks: context => this.provide(context),
       handleTerminalLink: link => this.follow(link),
@@ -61,6 +62,7 @@ export class ProjectLinks implements vscode.Disposable {
       root: path.resolve(root), rootIdentity: launch.key, valid, write, cols, rows: new Map(), watchers: [], ascii: false,
       inputNames: new Set(inputs.keys()), revision: 0,
       workspaceRoot: path.resolve(workspaceRoot ?? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root))?.uri.fsPath ?? root)};
+    state.membership = this.membershipFor?.(state.workspaceRoot!);
     this.results.set(terminal, state);
     // Subscribe before the first asynchronous observation, including attachment initialization.
     state.watchers = watchInputs(state.root!,state.workspaceRoot!,(name,kind) => this.diskChanged(state,name,kind));
@@ -98,8 +100,15 @@ export class ProjectLinks implements vscode.Disposable {
       label: d.file + ' (' + d.line + ', ' + d.column + ')', message: d.phase + ': ' + d.message, related: d.related};
   }
 
-  private observer(state: Membership) {
-    if (state.workspaceRoot && state.rootIdentity) return this.observerFor?.(state.workspaceRoot,state.rootIdentity);
+  // Terminal lifetime and workspace membership are independent. An in-flight
+  // check survives close, but cannot be inherited after removal and re-add.
+  private live(owner: Membership): boolean {
+    return !!owner.workspaceRoot && (!this.membershipFor ||
+      (owner.membership !== undefined && owner.membership === this.membershipFor(owner.workspaceRoot)));
+  }
+
+  private observer(owner: Membership) {
+    if (this.live(owner)) return this.observerFor?.(owner.workspaceRoot!,owner.rootIdentity!);
   }
 
   private manifestUnavailable(state: Membership): void {
@@ -109,7 +118,7 @@ export class ProjectLinks implements vscode.Disposable {
   private tracking(result: Result): ManifestTracking {
     const state = membership(result);
     return {
-      observeInput:this.observeInput,
+      observeInput:key => {if (this.live(state)) this.observeInput?.(key);},
       observeDirectory:(dir,entries) => this.observer(state)?.observeDirectory?.(dir,entries),
       observeManifest:read => {
         if (typeof read === 'string') this.observer(state)?.observeManifest(read);
@@ -126,11 +135,13 @@ export class ProjectLinks implements vscode.Disposable {
   }
 
   private share<T>(state: Membership, pending: Promise<T>, observe: (observer: ProjectState) => void): Promise<T> {
-    const {workspaceRoot,rootIdentity} = state;
+    const owner = membership(state);
     const subscribe = (observer: ProjectState) => {
-      if (observer.project.folder === workspaceRoot && observer.project.key === rootIdentity) observe(observer);
+      if (this.live(owner) && observer.project.folder === owner.workspaceRoot && observer.project.key === owner.rootIdentity) {
+        observe(observer);
+      }
     };
-    const current = this.observer(state);
+    const current = this.observer(owner);
     if (current) observe(current);
     this.inFlight.add(subscribe);
     const done = () => this.inFlight.delete(subscribe);
@@ -214,11 +225,15 @@ export class ProjectLinks implements vscode.Disposable {
     return true;
   }
 
-  private async checkProject(state: Result): Promise<boolean> {
-    if (!this.current(state) || !state.root || !state.workspaceRoot) return false;
-    // Closing a terminal ends further reads, not the observation already in flight.
+  private checkProject(state: Result): Promise<boolean> {
+    if (!this.current(state) || !state.root || !state.workspaceRoot) return Promise.resolve(false);
     const owner = membership(state);
-    const {root,workspaceRoot,rootIdentity:expected} = state;
+    const check = this.checkRoot(state,owner);
+    return this.share(owner,check,project => project.track(check));
+  }
+
+  private async checkRoot(state: Result, owner: Membership): Promise<boolean> {
+    const root = owner.root!, workspaceRoot = owner.workspaceRoot!, expected = owner.rootIdentity;
     try {
       const rootStat = await fs.lstat(root, {bigint: true});
       if (!rootStat.isDirectory() || keyOf(rootStat) !== expected) throw Error('Changed launch root');
@@ -248,9 +263,10 @@ export class ProjectLinks implements vscode.Disposable {
       if (!await this.checkProject(state)) return false;
       // Opening a newly arrived directory can look like compiler access
       // before the native watch is ready. Check known inputs immediately.
+      const owner = membership(state);
       let deferred: Promise<void> | undefined;
       const scan = new InputScan('src',(name,key) => {
-        const build = this.observer(state)?.executing?.build;
+        const build = this.observer(owner)?.executing?.build;
         if (!build || build.hasDirectory(name,key)) return true;
         deferred = build.done;
         return false;
@@ -299,7 +315,7 @@ export class ProjectLinks implements vscode.Disposable {
 
   private loseMembership(state: Membership, reason: string, cause: 'root' | 'manifest' = 'root'): void {
     const root = state.root, folder = state.workspaceRoot, key = state.rootIdentity;
-    if (root === undefined || folder === undefined || key === undefined) return;
+    if (!this.live(state) || root === undefined || folder === undefined || key === undefined) return;
     const siblings = [...this.results.values()].filter(result =>
       result.root === root && result.workspaceRoot === folder && result.rootIdentity === key);
     // A concurrent check may already have retired the whole membership.
@@ -449,7 +465,7 @@ export class ProjectLinks implements vscode.Disposable {
     if (state.timer) clearTimeout(state.timer);
     state.timer = undefined;
     for (const watcher of state.watchers.splice(0)) watcher.dispose();
-    state.inputNames.clear(); state.workspaceRoot = undefined;
+    state.inputNames.clear(); state.workspaceRoot = undefined; state.membership = undefined;
     state.root = undefined; state.rootIdentity = undefined; state.inputs = undefined; state.targets = undefined;
     state.valid = undefined; state.write = undefined;
   }

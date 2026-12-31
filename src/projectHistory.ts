@@ -76,7 +76,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   readonly history = new Candidates();
   readonly subscriptions: vscode.Disposable[] = [];
   private timeline = Promise.resolve();
-  private pending = new Set<Promise<void>>();
+  private pending = new Set<Promise<unknown>>();
   get observing(): boolean {return this.pending.size > 0;}
   revision = 0;
   review?: InputReview;
@@ -246,13 +246,15 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     this.executing?.manifestChanged?.(undefined);
   }
 
-  private track(observation: Promise<void>): void {
+  track(observation: Promise<unknown>): void {
+    if (this.pending.has(observation)) return;
     this.pending.add(observation);
     if (this.pending.size === 1) this.executing?.observing?.(true);
-    void observation.then(() => {
+    const done = () => {
       this.pending.delete(observation);
       if (!this.observing && !this.disposed) this.executing?.observing?.(false);
-    });
+    };
+    void observation.then(done,done);
   }
 
   private enqueue(observation: string | Promise<string | undefined>, draft?: string): void {
@@ -303,6 +305,8 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
     // Establish the disk baseline even when the command starts with a draft.
     this.disk();
     await this.settled();
+    // Membership loss already cancelled the operation and released its handle.
+    if (this.disposed) return;
     if (!this.directory || keyOf(await this.directory.stat({bigint:true})) !== this.project.key) throw new Error('Project directory changed.');
   }
   async settled(): Promise<void> {

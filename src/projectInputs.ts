@@ -1,12 +1,12 @@
 import * as vscode from 'vscode';
+import type {ProjectState} from './projectHistory';
 import * as path from 'node:path';
 import {createHash} from 'node:crypto';
 import {lstatSync, realpathSync, watch, type FSWatcher, type Dirent} from 'node:fs';
-import {changedPaths, currentInput, editorStamp, InputsChanged, keyOf, manifest, type ManifestTracking, type Project, type SourceRead, readInputFile, relativeInput, sameInputs} from './projectContext';
+import {changedPaths, currentInput, editorStamp, InputsChanged, keyOf, manifest, type ManifestTracking, type Project, type ScanScope, type SourceRead, readInputFile, relativeInput, sameInputs, sameRoot} from './projectContext';
 
 export type DiskEvent = 'change' | 'create' | 'delete';
 const textHash = (text: string) => createHash('sha256').update(text,'utf16le').digest('hex');
-type Scope = (name: string, present: boolean) => boolean;
 type Listener = (name: string, kind: DiskEvent, file: string) => void;
 const watches = new Map<string,{listeners: Set<Listener>; subscriptions: vscode.Disposable[]}>();
 
@@ -68,6 +68,21 @@ export async function verifiedSave(file: string, text: string, tracking?: Manife
   } catch { /* Missing, unsafe or undecodable inputs cannot verify an editor save. */ }
 }
 
+function directoryKey(dir: string): string {
+  const stat = lstatSync(dir,{bigint:true});
+  if (!stat.isDirectory()) throw Error('Unsafe source directory: ' + dir);
+  return keyOf(stat);
+}
+
+// Saves and directory watches must address the original workspace object.
+export function checkLocation(state: ProjectState): string {
+  const {project} = state;
+  if (sameRoot(project)) return project.key;
+  if (state.lostRoot) state.lostRoot(project);
+  else state.history.forget();
+  throw new Error('The selected project changed. Select the project again.');
+}
+
 // Keep disk evidence from project selection through the launch decision.
 // Watcher and editor save events can arrive in either order. A save accounts
 // for one exact file stamp, never for a later write to the same path.
@@ -93,26 +108,34 @@ export class InputReview {
   // can move a draft in either direction, even as Auto Save makes it clean.
   readonly drafts = new Map<vscode.TextDocument,string | undefined>();
   readonly savedNames = new Set<string>();
-  constructor(private readonly tracking?: ManifestTracking & {project?: Project}) {}
+  constructor(private readonly tracking?: ProjectState) {}
 
   // A folder event can overtake the end of the initial walk. Preserve the
   // first observation of each input even while siblings are still being read.
   readonly observeDirectory = (dir: string, entries: Dirent[]): void => {
     if (this.stamps || this.enumerated.has(dir)) return;
     const children = new Set<string>();
-    // An absent ancestor means every later file below it is new.
-    if (this.enumerated.get(path.dirname(dir))?.has(path.basename(dir)) !== false) {
-      for (const entry of entries) {
-        if (entry.isDirectory()) children.add(entry.name);
-        if (entry.isFile() && entry.name.endsWith('.mgn')) this.listed(path.join(dir,entry.name),null);
-      }
+    for (const entry of entries) {
+      if (entry.isDirectory()) children.add(entry.name);
+      if (entry.isFile() && entry.name.endsWith('.mgn')) this.listed(path.join(dir,entry.name),null);
     }
     this.enumerated.set(dir,children);
   };
 
+  // Even an unlisted grandchild is new if an ancestor was absent.
+  private initiallyAbsent(name: string): boolean {
+    let child = name;
+    for (let parent = path.dirname(child); parent !== child; parent = path.dirname(child)) {
+      const entries = this.enumerated.get(parent);
+      if (entries && (child === name || !entries.has(path.basename(child)))) return true;
+      child = parent;
+    }
+    return false;
+  }
+
   readonly listed = (name: string, value: string | null): void => {
     if (this.initialStamps.has(name) && this.initialStamps.get(name) !== null) return;
-    if (!this.initialStamps.has(name) && this.enumerated.has(path.dirname(name))) {
+    if (!this.initialStamps.has(name) && this.initiallyAbsent(name)) {
       this.initialStamps.set(name,undefined);
     } else if (!this.initialScans.some(scan => scan.absent(name))) this.initialStamps.set(name,value);
   };
@@ -137,29 +160,38 @@ export class InputReview {
     if (!entries) return;
     // realpath() yielded after the asynchronous stat. Resolve the identity
     // here, on the same turn as reuse/registration and before readdir().
-    const stat = lstatSync(dir,{bigint:true});
-    if (!stat.isDirectory()) throw Error('Unsafe source directory: ' + dir);
-    const key = keyOf(stat), current = entries.get(dir);
+    const root = !name && this.tracking;
+    const key = root ? checkLocation(root) : directoryKey(dir);
+    const current = entries.get(dir);
     if (listedKey && key !== listedKey) this.record(name + path.sep);
     if (current?.key === key) return;
     if (current) this.detach(dir);
     const watcher = watch(dir,{persistent:false},(event,child) => {
       const entry = entries.get(dir);
       if (entry?.watcher !== watcher) return;
-      if (!child) {this.record((name || 'src') + path.sep); return;}
+      if (root && event === 'rename') {
+        try {checkLocation(root);} catch {this.detach(); return;}
+      }
+      if (!child) {lostEvents(); return;}
       const file = path.join(dir,child);
       const nested = event === 'rename' && entries.get(file);
       if (nested) {
         try {
-          if (keyOf(lstatSync(file,{bigint:true})) !== nested.key || realpathSync.native(file) !== file) this.detach(file);
+          if (directoryKey(file) !== nested.key || realpathSync.native(file) !== file) this.detach(file);
         } catch {this.detach(file);}
       }
       // Parent watches also see real source changes. A rename can mean
       // either removal or arrival. Recheck the path before scanning it.
       notifyInputs(vscode.Uri.file(file),event === 'change' ? 'change' : 'create');
     });
-    watcher.on('error',() => this.record((name || 'src') + path.sep));
+    const lostEvents = () => {
+      if (entries.get(dir)?.watcher !== watcher) return;
+      if (root) root.forgetEntry();
+      else this.record(name + path.sep);
+    };
+    watcher.on('error',lostEvents);
     entries.set(dir,{key,watcher});
+    if (root) checkLocation(root);
   }
 
   private detach(dir?: string): void {
@@ -201,7 +233,8 @@ export class InputReview {
     } else if (doc.isDirty && !doc.isClosed) {
       this.drafts.set(doc,name);
       if (!this.stamps && name && !this.initialStamps.has(name)) {
-        this.initialStamps.set(name,currentInput(doc.uri.fsPath,name,this.tracking));
+        const value = currentInput(doc.uri.fsPath,name,this.tracking);
+        this.initialStamps.set(name,this.initiallyAbsent(name) ? undefined : value);
       }
     }
   }
@@ -221,7 +254,7 @@ export class InputReview {
 
   // A scan can straddle a verified save. Accept both ends of that transition,
   // but remember any other observation even if the caller has to rescan.
-  beginScan(scope?: Scope) {
+  beginScan(scope?: ScanScope) {
     // The first directory listing establishes membership. Compare stamps
     // once the command has finished its first complete walk.
     if (!this.stamps) return (current: Map<string,string>) => {
@@ -257,9 +290,9 @@ export class InputReview {
     };
   }
 
-  compare(before: Map<string,string>, current: Map<string,string>, scope?: Scope): void {
+  compare(before: Map<string,string>, current: Map<string,string>, scope?: ScanScope): void {
     for (const name of changedPaths(before,current)) {
-      if (scope && !scope(name,current.has(name))) continue;
+      if (scope && !scope(name,current.has(name) ? 'stamp' : 'absence')) continue;
       const existed = before.has(name);
       this.record(name,existed ? current.get(name) : undefined,existed);
     }
@@ -272,14 +305,15 @@ export class InputReview {
     }
   }
 
-  interrupted(scan: InputsChanged, scope?: Scope): void {
+  interrupted(scan: InputsChanged, scope?: ScanScope): void {
     if (!this.stamps && scan.partial && !scope) this.additions(scan.partial);
     for (const [name,value] of scan.partial ?? []) {
-      if (scope && !scope(name,true)) continue;
+      if (scope && !scope(name,'stamp')) continue;
       if (!this.stamps) this.listed(name,value);
       if (this.stamps || this.initialStamps.get(name) !== value) this.record(name,value);
     }
     for (const name of scan.paths) {
+      if (scope && !scope(name,'missing')) continue;
       if (this.stamps && name.endsWith(path.sep)) this.directoryChanged(name);
       else this.record(name);
     }
@@ -287,7 +321,7 @@ export class InputReview {
     if (!this.stamps && scan.partial) {
       if (!scope) this.initialScans.push(scan);
       else this.initialChecks.push(initial => {
-        for (const name of initial.keys()) if (scope(name,false) && scan.absent(name)) this.record(name);
+        for (const name of initial.keys()) if (scope(name,'absence') && scan.absent(name)) this.record(name);
       });
     }
     for (const name of this.stamps?.keys() ?? []) if (scan.absent(name)) this.record(name);
@@ -325,7 +359,7 @@ export class InputReview {
     // baseline exists, the first event establishes prior membership.
     if (this.stamps) existed = this.stamps.has(name);
     else if (this.initialStamps.has(name)) existed = this.initialStamps.get(name) !== undefined;
-    else if (this.enumerated.has(path.dirname(name)) || this.initialScans.some(scan => scan.absent(name))) existed = false;
+    else if (this.initiallyAbsent(name) || this.initialScans.some(scan => scan.absent(name))) existed = false;
     this.changes.set(name,{existed,stamp:value,text});
   }
   saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {
