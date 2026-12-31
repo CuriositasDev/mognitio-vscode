@@ -1,6 +1,7 @@
 """Operation-scoped Linux process supervisor. Control uses framed JSON only."""
 import base64
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import tomllib
 from collections import deque
@@ -104,6 +106,7 @@ class SourceWatch:
 
     def __init__(self, root, libc, selector, send):
         self.send = send
+        self.invalidated = None
         self.root = root
         self.libc = libc
         self.selector = selector
@@ -169,12 +172,12 @@ class SourceWatch:
                 self.paths.pop(wd)
                 self.libc.inotify_rm_watch(self.stream.fileno(), wd)
 
-    def invalidate_links(self):
-        # One notification per attempt, even when the original files are
-        # restored before the next checkpoint or the CLI is still running.
-        if self.send:
-            self.send({'type': 'invalidated', 'reason': 'inputs'})
-            self.send = None
+    def invalidate_links(self, reason='inputs'):
+        # Loss of the shared queue also breaks manifest continuity. Escalate
+        # even if a previous observation already invalidated source links.
+        if self.invalidated is None or (self.invalidated == 'inputs' and reason == 'entry'):
+            self.send({'type': 'invalidated', 'reason': reason})
+            self.invalidated = reason
 
     def draining(self, items):
         # Our own directory and file opens also occupy the inotify queue.
@@ -206,6 +209,16 @@ class SourceWatch:
                 # A positive observation is final for this launch. Do not
                 # accumulate paths for the lifetime of a long-running program.
                 if self.error or self.manifest_replaced or (self.changed and self.changed != {'mognitio.toml'}):
+                    # A later buffer may already report loss of manifest
+                    # events. Drain only what is queued, even under churn.
+                    queued = ctypes.c_int()
+                    fcntl.ioctl(self.stream, termios.FIONREAD, queued)
+                    while queued.value > 0 and not self.error:
+                        tail = self.stream.read(min(queued.value, 65536))
+                        if not tail:
+                            break
+                        queued.value -= len(tail)
+                        self.observe(tail, listing)
                     self.close()
         except OSError as error:
             self.error = error
@@ -221,9 +234,10 @@ class SourceWatch:
             offset += INOTIFY_EVENT.size
             name = os.fsdecode(events[offset:offset + size].rstrip(b'\0'))
             offset += size
-            if wd == -1:  # Queue overflow
-                self.changed.add('src' + os.sep)
-                continue
+            if wd == -1:  # IN_Q_OVERFLOW covers both sources and the manifest.
+                self.invalidate_links('entry')
+                self.error = ValueError('Input monitor overflow. Select the project and confirm the operation again.')
+                return
             if mask & IN_IGNORED:
                 self.paths.pop(wd, None)
                 continue
@@ -945,7 +959,7 @@ class Supervisor:
         changed_paths.extend(monitor.poll())
         if 'mognitio.toml' in monitor.changed:
             self.check_entry(self.expected_entry)
-        if monitor.error and command == 'build':
+        if monitor.error and (command == 'build' or monitor.invalidated == 'entry'):
             return {'status': 'cancelled', 'error': str(monitor.error), 'outputComplete': True}
         if not approved or changed_paths:
             return {'status': 'retry', 'inputsChanged': bool(changed_paths), 'outputComplete': True,
@@ -993,11 +1007,13 @@ class Supervisor:
                             with open(filename, 'xb') as stream:
                                 stream.write(raw)
                         check = self.run_child([self.toolchain.executable, 'build', 'mognitio.toml', '-o', os.path.join(duplicate, 'output')], duplicate, 'verification')
-                        if check['exitCode'] == 1 and check['stderr'] == outcome['stderr'] and not check['stdout'] and check['outputComplete'] and check['captureComplete'] and check['clean'] and not check.get('descendants') and not self.cancelled:
-                            result['confirmedStderr'] = text
+                        eligible = (check['exitCode'] == 1 and check['stderr'] == outcome['stderr'] and
+                                    not check['stdout'] and check['outputComplete'] and check['captureComplete'] and
+                                    check['clean'] and not check.get('descendants') and not self.cancelled)
                     finally:
                         shutil.rmtree(duplicate)
-                else:
+                # The independent build can outlive a change to the original inputs.
+                if eligible and not monitor.poll() and not monitor.error:
                     result['confirmedStderr'] = text
             except InputsChanged:
                 monitor.invalidate_links()

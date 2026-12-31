@@ -12,7 +12,7 @@ export type ManifestObserver = (text: string | Promise<string | undefined>) => v
 export type SourceRead = {initial: string; after?: string; current: string; bytes: Buffer};
 export interface InputTracking {
   observeDirectory?: (name: string, entries: Dirent[]) => void;
-  observeSource?: (read: SourceRead) => void;
+  observeSource?: (read: SourceRead | undefined) => void;
   observeInput?: (key: string) => void;
   manifestUnavailable?: () => void;
 }
@@ -45,6 +45,7 @@ export async function readInputFile(file: string, name: string, tracking?: Parti
     const initial = inputStamp(await fs.lstat(file,{bigint:true}),tracking);
     if (expected !== undefined && initial !== expected) return;
     const fd = await fs.open(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let evidence: SourceRead | undefined;
     try {
       if (descriptorStamp(await fd.stat({bigint:true}),name,tracking) !== initial) return;
       // Register before yielding, even if a subsequent check rejects the read.
@@ -53,9 +54,12 @@ export async function readInputFile(file: string, name: string, tracking?: Parti
       const bytes = await read;
       const after = descriptorStamp(await fd.stat({bigint:true}),name,tracking);
       const current = inputStamp(await fs.lstat(file,{bigint:true}),tracking);
-      if (name !== manifest) tracking?.observeSource?.({initial,after,current,bytes});
+      evidence = {initial,after,current,bytes};
       if (initial === after && after === current) return {bytes,identity:initial};
-    } finally {await fd.close();}
+    } finally {
+      try {if (name !== manifest) tracking?.observeSource?.(evidence);}
+      finally {await fd.close();}
+    }
   } catch (error) {
     if (name === manifest) tracking?.manifestUnavailable?.();
     else if (missing(error)) return;
@@ -64,7 +68,8 @@ export async function readInputFile(file: string, name: string, tracking?: Parti
 }
 export type Entry = {name: string, root_namespace: string};
 export type Project = {folder: string, root: string, key: string, source: string, sourceKey?: string};
-export type Inputs = {files: Map<string, Buffer>, stamps: Map<string, string>};
+export type Inputs = {files: Map<string, Buffer>, stamps: Map<string, string>,
+  hasDirectory: (name: string, key: string) => boolean};
 
 export function supportedOS(release: string): boolean {
   const fields = new Map<string, string>();
@@ -269,7 +274,7 @@ function pendingParent(name: string, pending?: ReadonlySet<string>): boolean {
 export class InputScan {
   readonly stamps = new Map<string,string>();
   readonly unvisited: Set<string>;
-  constructor(subtree = 'src') {this.unvisited = new Set([subtree]);}
+  constructor(subtree = 'src', readonly visit?: Inputs['hasDirectory']) {this.unvisited = new Set([subtree]);}
 
   remaining() {
     if (!this.stamps.size) return;
@@ -308,10 +313,11 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     tracking?.observeInput?.(keyOf(st));
     const value = stamp(st);
     listed?.(name,value);
+    // The stamp belongs to the stat, even if path validation finishes later.
+    stamps.set(name,value);
     if (!st.isFile() || st.nlink !== 1n || await fs.realpath(file) !== file) {
       throw new Error('Unsafe project input: ' + file + '. Use regular files without links.');
     }
-    stamps.set(name,value);
   };
   const children = async (name: string) => {
     const dir = path.join(root, name);
@@ -319,6 +325,7 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     directories.set(name,st && stamp(st));
     if (!st) return [];
     if (!st.isDirectory() || await fs.realpath(dir) !== dir) throw new Error('Unsafe source directory: ' + dir);
+    if (options.scan?.visit && !options.scan.visit(name,keyOf(st))) return [];
     directory?.(dir,name,keyOf(st));
     return fs.readdir(dir,{withFileTypes:true});
   };
@@ -346,6 +353,7 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
       try {await add(child);}
       catch (error) {
         if (!missing(error)) throw error;
+        stamps.delete(child);
         removed.push(child);
       }
     }
@@ -364,7 +372,8 @@ export async function inspectInputs(root: string, tracking?: InputTracking, opti
     }
     return true;
   };
-  return {stamps,current};
+  const hasDirectory = (name: string, key: string) => !!directories.get(name)?.startsWith(key + ':');
+  return {stamps,current,hasDirectory};
 }
 
 export function sameInputs(a: Map<string,string>, b: Map<string,string>): boolean {
@@ -383,7 +392,7 @@ export async function snapshot(root: string, stamps: Map<string,string>, trackin
     if (!observed) throw new InputsChanged([name]);
     files.set(name,observed.bytes);
   }
-  const current = await listInputs(root,tracking);
-  if (!sameInputs(stamps,current)) throw new InputsChanged([...changedPaths(stamps,current)]);
-  return {files, stamps};
+  const current = await inspectInputs(root,tracking);
+  if (!sameInputs(stamps,current.stamps)) throw new InputsChanged([...changedPaths(stamps,current.stamps)]);
+  return {files, stamps, hasDirectory: current.hasDirectory};
 }

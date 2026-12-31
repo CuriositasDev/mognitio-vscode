@@ -87,7 +87,7 @@ export class InputReview {
   private pending = new Set<Promise<unknown>>();
   private proofs = new Map<string,{file: string; text: string; value: string}>();
   private generation = 0;
-  private directories: Map<string,{key: string; watcher: FSWatcher; children: boolean}> | undefined = new Map();
+  private directories: Map<string,{key: string; watcher: FSWatcher}> | undefined = new Map();
 
   // An explicit undefined remembers a draft outside this project. An alias
   // can move a draft in either direction, even as Auto Save makes it clean.
@@ -126,13 +126,13 @@ export class InputReview {
     // the child itself cannot distinguish a move from a namesake file.
     let parent = root;
     for (const part of name.split(path.sep)) {
-      this.subscribe(parent,path.relative(root,parent),false);
+      this.subscribe(parent,path.relative(root,parent));
       parent = path.join(parent,part);
     }
-    this.subscribe(dir,name,true,listedKey);
+    this.subscribe(dir,name,listedKey);
   };
 
-  private subscribe(dir: string, name: string, children: boolean, listedKey?: string): void {
+  private subscribe(dir: string, name: string, listedKey?: string): void {
     const entries = this.directories;
     if (!entries) return;
     // realpath() yielded after the asynchronous stat. Resolve the identity
@@ -141,27 +141,25 @@ export class InputReview {
     if (!stat.isDirectory()) throw Error('Unsafe source directory: ' + dir);
     const key = keyOf(stat), current = entries.get(dir);
     if (listedKey && key !== listedKey) this.record(name + path.sep);
-    if (current?.key === key) {
-      current.children ||= children;
-      return;
-    }
+    if (current?.key === key) return;
     if (current) this.detach(dir);
     const watcher = watch(dir,{persistent:false},(event,child) => {
       const entry = entries.get(dir);
       if (entry?.watcher !== watcher) return;
       if (!child) {this.record((name || 'src') + path.sep); return;}
-      if (event !== 'rename') return;
       const file = path.join(dir,child);
-      const nested = entries.get(file);
+      const nested = event === 'rename' && entries.get(file);
       if (nested) {
         try {
           if (keyOf(lstatSync(file,{bigint:true})) !== nested.key || realpathSync.native(file) !== file) this.detach(file);
         } catch {this.detach(file);}
       }
-      if (entry.children) notifyInputs(vscode.Uri.file(file),'create');
+      // Parent watches also see real source changes. A rename can mean
+      // either removal or arrival. Recheck the path before scanning it.
+      notifyInputs(vscode.Uri.file(file),event === 'change' ? 'change' : 'create');
     });
     watcher.on('error',() => this.record((name || 'src') + path.sep));
-    entries.set(dir,{key,watcher,children});
+    entries.set(dir,{key,watcher});
   }
 
   private detach(dir?: string): void {
@@ -327,7 +325,7 @@ export class InputReview {
     // baseline exists, the first event establishes prior membership.
     if (this.stamps) existed = this.stamps.has(name);
     else if (this.initialStamps.has(name)) existed = this.initialStamps.get(name) !== undefined;
-    else if (this.initialScans.some(scan => scan.absent(name))) existed = false;
+    else if (this.enumerated.has(path.dirname(name)) || this.initialScans.some(scan => scan.absent(name))) existed = false;
     this.changes.set(name,{existed,stamp:value,text});
   }
   saved(name: string, file: string, text?: string, expected?: string): Promise<string | undefined> {

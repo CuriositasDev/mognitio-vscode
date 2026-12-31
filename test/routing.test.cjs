@@ -8,7 +8,14 @@ const uri=p=>({scheme:'file',fsPath:p,toString:()=>pathToFileURL(p).href});
 const document=p=>({uri:uri(p),languageId:'mognitio'});
 const folder=p=>({uri:uri(p),name:p});
 const tick=()=>new Promise(r=>setImmediate(r));
-async function until(fn){for(let i=0;i<200;i++){if(fn())return;await tick();}throw Error('reconciliation did not finish');}
+async function until(fn){
+ // Reconciliation awaits realpath. Event loop turns do not bound filesystem latency.
+ const deadline=performance.now()+2000;
+ while(!fn()){
+  if(performance.now()>=deadline)throw Error('reconciliation did not finish');
+  await new Promise(resolve=>setTimeout(resolve,5));
+ }
+}
 function fixture(t,{folders=[],docs=[],platform='linux',arch='x64',remoteName,startError,choice}={}){
  const registered={},created=[],events={},warnings=[],infos=[],trace=[],prompts=[],actions=[],errors=[];
  class Session {

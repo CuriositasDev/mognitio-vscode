@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import {documents, InputReview, watchInputs} from './projectInputs';
 import {constants, lstatSync, promises as fs} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
-import {changedPaths, currentInput, editorStamp, entryOf, inputStamp, InputsChanged, type InputScan, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking, type SourceRead,
+import {changedPaths, currentInput, editorStamp, entryOf, inputStamp, InputsChanged, type InputScan, type Inputs, inspectInputs, keyOf, manifest, type Entry, type ManifestObserver, type ManifestTracking, type SourceRead,
   Project, relativeInput, sameRoot} from './projectContext';
 import type {ArtifactIdentity} from './projectSupervisor';
 
@@ -83,7 +83,7 @@ export class ProjectState implements vscode.Disposable, ManifestTracking {
   disposed = false;
   executing?: {
     stamps: Map<string,string>, changed: boolean, diskChanged?: () => void,
-    build?: Promise<void>;
+    build?: {done: Promise<void>; hasDirectory: Inputs['hasDirectory']};
     observing?: (pending: boolean) => void,
     manifestChanged?: (entry: Entry | undefined) => void
   };

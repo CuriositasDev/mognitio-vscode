@@ -2098,6 +2098,178 @@ for(const op of ['build','test'])test('nested watch handoff, '+op,async t=>{
 });
 
 // Closing the terminal retires navigation, not the already started check.
+for(const mode of ['alias','missing','same'])test('retired terminal root check, '+mode,async t=>{
+ const h=await commandFixture(t,'validate'),alias=h.alias(),root=h.f.root;
+ const state=await priorBuild(h),link=await diagnosticLink(h,state,alias);
+ const output=fs.statSync(h.output).ino;
+ let observed=false;
+ h.hooks.prompt=async(title,action)=>{
+  if(!title.startsWith('Confirm '))return action;
+  const result=h.commands.links.results.get(link.terminal);
+  h.hooks.resolved=file=>{
+   if(file!==alias)return;
+   observed=true;
+   h.commands.links.close(link.terminal);
+   retarget(alias,root);
+  };
+  if(mode==='alias')retarget(alias,h.f.directory);
+  if(mode==='missing')h.hooks.lstat=async(file,...args)=>{
+   if(file===root){
+    h.hooks.lstat=undefined;
+    observed=true;h.commands.links.close(link.terminal);
+    throw Object.assign(Error('Missing project'),{code:'ENOENT'});
+   }
+   return fs.promises.lstat(file,...args);
+  };
+  h.notify(sourceName);
+  await result.pending;
+  h.hooks.resolved=undefined;
+  return action;
+ };
+ await h.commands.run('build');
+ assert(observed);
+ assert.equal(fs.statSync(h.output).ino===output,mode!=='same');
+ if(mode!=='same'){
+  assert.deepEqual(state.history.args,[]);
+  assert(!state.history.previous(h.output));
+ }
+});
+
+for(const mode of ['tree','file','recreated','note'])test('review parent notification, '+mode,async t=>{
+ const h=await commandFixture(t,'saveCheck'),state=await priorBuild(h),root=h.f.root;
+ const src=path.join(root,'src'),dir=path.join(src,'generated'),away=path.join(h.f.directory,'away');
+ const before=fs.statSync(h.output).ino,draft=h.edit(sourceName,'draft');
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.pause('build',async()=>{
+  fs.mkdirSync(dir);h.hooks.created('src/generated',root);
+  await state.settled();
+  if(mode==='tree'){
+   fs.renameSync(src,away);await wait(40);fs.renameSync(away,src);
+  }else{
+   if(mode==='recreated'){
+    fs.renameSync(dir,away);fs.mkdirSync(dir);
+    await wait(40);await state.settled();
+   }
+   const file=path.join(mode==='recreated'?dir:src,mode==='note'?'note.txt':'extra.mgn');
+   fs.writeFileSync(file,'intermediate');fs.unlinkSync(file);
+  }
+  await wait(40);
+ });
+ const changed=mode!=='note';
+ assert.equal(draft.isDirty,changed);
+ assert.equal(fs.statSync(h.output).ino===before,changed);
+ if(changed)assert.match(h.details.at(-1),mode==='tree'?/src\/demo\.mgn/:/Temporary: src\/(generated\/)?extra\.mgn/);
+});
+
+for(const first of ['opens','source','manifest'])test('shared queue loss after '+first,async t=>{
+ const h=await commandFixture(t,'launch'),state=await priorBuild(h),root=h.f.root;
+ const before=fs.statSync(h.output).ino,generation=state.history.generation;
+ const link=await diagnosticLink(h,state,root),result=h.commands.links.results.get(link.terminal);
+ // Use the kernel's queue with alternating opens. Neither name is an input.
+ const limit=Number(fs.readFileSync('/proc/sys/fs/inotify/max_queued_events','utf8'));
+ const files=['left','right'].map(name=>path.join(root,name));
+ for(const file of files)fs.writeFileSync(file,'');
+ await h.pause('build',()=>{
+  if(first==='source'){
+   const file=path.join(root,'src/extra.mgn');
+   fs.writeFileSync(file,'temporary');fs.unlinkSync(file);
+  }
+  if(first==='manifest')fs.appendFileSync(path.join(root,manifestName),'# same entry\n');
+  for(let i=0;i<=limit;i++)fs.closeSync(fs.openSync(files[i%2],'r'));
+ },/entry|monitor|overflow/i);
+ assert(result.reason);
+ assert.equal(fs.statSync(h.output).ino,before);
+ assert(state.history.generation>generation);
+ assert.deepEqual(state.history.args,[]);
+ assert(!state.history.previous(h.output));
+});
+
+for(const mode of ['source','note'])test('Run verification history, '+mode,async t=>{
+ const h=await commandFixture(t,'validate'),root=h.f.root;
+ const cli=path.join(h.f.directory,'cli');
+ const program=fs.readFileSync(cli,'utf8');
+ fs.writeFileSync(cli,program.replace("if os.path.exists('diagnose'):",[
+  "if sys.argv[1]=='build':",
+  " file="+JSON.stringify(path.join(root,'src',mode==='source'?'extra.mgn':'note.txt')),
+  " open(file,'w').close();os.unlink(file)",
+  " open("+JSON.stringify(path.join(root,'verified'))+",'w').close()",
+  "if True:"
+ ].join('\n')));
+ await h.commands.run('run');
+ assert.deepEqual(h.errors,[]);
+ assert(fs.existsSync(path.join(root,'verified')));
+ assert.match(h.messages.join(''),/invalid value/);
+ const result=h.commands.links.results.get(h.hooks.terminal);
+ if(result)for(let i=0;i<100&&!result.reason&&!result.rows.size;i++)await wait(5);
+ assert.equal(!!result?.rows.size,mode==='note');
+});
+
+for(const restored of [false,true])test('initial missing child, restored='+restored,async t=>{
+ const h=await commandFixture(t,'validate'),root=h.f.root,src=path.join(root,'src');
+ const dir=path.join(src,'generated'),file=path.join(dir,'extra.mgn');
+ let changed=false,release,paused=false;
+ const gate=new Promise(resolve=>{release=resolve;});
+ t.after(release);
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ h.hooks.enumerate=async name=>{
+  if(name!==src)return;
+  h.hooks.enumerate=undefined;
+  fs.mkdirSync(dir);fs.writeFileSync(file,'temporary');
+  // Let the initial listing overtake the new folder's own watcher.
+  h.hooks.lstat=async (target,...args)=>{
+   if(target===dir&&!paused){paused=true;await gate;}
+   if(target===file){
+    h.hooks.lstat=undefined;
+    fs.unlinkSync(file);changed=true;
+    try{return await fs.promises.lstat(file,...args);}
+    finally{if(restored)fs.writeFileSync(file,'created');release();}
+   }
+   return fs.promises.lstat(target,...args);
+  };
+  h.hooks.created('src/generated',root);
+ };
+ await h.commands.run('test');
+ assert.deepEqual(h.errors,[]);
+ assert(changed);
+ assert(!fs.existsSync(path.join(root,'started')));
+ assert.match(h.details.at(-1),restored?/Added: src\/generated\/extra\.mgn/:/Temporary: src\/generated\/extra\.mgn/);
+});
+
+for(const mode of ['realpath','failed close'])test('diagnostic observation boundary, '+mode,async t=>{
+ const h=await commandFixture(t,'validate'),state=await priorBuild(h),root=h.f.root;
+ const link=await diagnosticLink(h,state,root),file=path.join(root,sourceName);
+ let resume,ready;
+ const gate=new Promise(resolve=>{resume=resolve;});
+ const started=new Promise(resolve=>{ready=resolve;});
+ t.after(resume);
+ if(mode==='realpath'){
+  h.hooks.resolved=async name=>{
+   if(name===file){h.hooks.resolved=undefined;ready();await gate;}
+  };
+ }else h.hooks.open=async(name,...args)=>{
+  const fd=await fs.promises.open(name,...args);
+  if(name===file){
+   h.hooks.open=undefined;
+   const close=fd.close.bind(fd);
+   fd.readFile=async()=>{throw Error('read failed before selection');};
+   fd.close=async()=>{await close();ready();await gate;};
+  }
+  return fd;
+ };
+ const click=h.hooks.provider.handleTerminalLink(link);
+ await started;
+ fs.writeFileSync(file,'current');
+ h.hooks.resolved=async name=>{
+  if(name===file){h.hooks.resolved=undefined;resume();await click;}
+ };
+ h.hooks.prompt=(title,action)=>title.startsWith('Project inputs changed')?undefined:action;
+ await h.commands.run('test');
+ assert.deepEqual(h.errors,[]);
+ assert(!h.hooks.resolved);
+ assert(!h.confirmations.some(m=>m.startsWith('Project inputs changed')),h.details.at(-1));
+ assert.equal(fs.readFileSync(path.join(root,'started'),'utf8'),'current');
+});
+
 for(const op of ['run','build','comment'])test('retired terminal entry read, '+op,async t=>{
  const h=await commandFixture(t,'validate'),state=await priorBuild(h),root=h.f.root;
  const before=fs.statSync(h.output).ino,link=await diagnosticLink(h,state,root);
@@ -2267,7 +2439,7 @@ for(const change of ['edited','added','removed','later','interrupted'])test('dia
 
 // The parent is already watched, but its first listing has not happened.
 // The child may disappear entirely before we can subscribe to it.
-for(const mode of ['build','test','notes','linked notes','resized notes'])test('unlisted child directory, '+mode,async t=>{
+for(const mode of ['build','test','notes','linked notes','resized notes','clicked notes','delayed notes'])test('unlisted child directory, '+mode,async t=>{
  const h=await commandFixture(t,'build'),state=await priorBuild(h);
  const root=h.f.root,before=fs.statSync(h.output).ino;
  const script=path.join(h.f.directory,'runtime/supervisor.py'),cli=path.join(h.f.directory,'cli');
@@ -2283,6 +2455,7 @@ for(const mode of ['build','test','notes','linked notes','resized notes'])test('
    "    while not os.path.exists(os.path.join(root,'listed')) and time.monotonic()<until: time.sleep(.005)",point
   ].join('\n    ')));
  const notes=mode.endsWith('notes');
+ let click,opened=false;
  const link=mode.includes(' notes')?await diagnosticLink(h,state,root):undefined;
  if(!notes)fs.writeFileSync(cli,fs.readFileSync(cli,'utf8').replace("if os.path.exists('diagnose'):",[
   "os.mkdir('src/new')",
@@ -2307,6 +2480,12 @@ for(const mode of ['build','test','notes','linked notes','resized notes'])test('
    h.commands.links.resize(link.terminal,20);
    await wait(100);
   }
+  if(mode==='clicked notes'){
+   h.workspace.openTextDocument=()=>{opened=true;throw Error('stop after the open request');};
+   click=h.hooks.provider.handleTerminalLink(link);
+   await wait(80);
+  }
+  if(mode==='delayed notes')h.notify(sourceName);
   for(const result of h.commands.links.results.values())await result.pending;
   await state.settled();
   fs.writeFileSync(path.join(root,'listed'),'');
@@ -2315,6 +2494,8 @@ for(const mode of ['build','test','notes','linked notes','resized notes'])test('
   await h.commands.run(mode);
   assert.equal(fs.readFileSync(path.join(root,'listed'),'utf8'),'intermediate');
  }
+ if(click){await click;assert(opened);}
+ if(mode==='delayed notes')assert(!h.commands.links.results.get(link.terminal).reason);
  if(mode==='resized notes'){
   const result=h.commands.links.results.get(link.terminal);
   for(let i=0;i<100&&result.generation<3;i++)await wait(5);
