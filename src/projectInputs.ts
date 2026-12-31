@@ -191,20 +191,30 @@ export class InputReview {
     };
     watcher.on('error',lostEvents);
     entries.set(dir,{key,watcher});
-    if (root) {
-      // A self-rename and a namesake child produce the same fs.watch
-      // filename. The parent reports the actual directory entry, even
-      // when a move has already been reversed by the next event turn.
-      for (const target of new Set([dir,root.project.folder])) {
-        const parent = this.watch(path.dirname(target),(event,child) => {
-          if (entries.get(dir)?.watcher !== watcher) return;
-          if (!child) lostEvents();
-          else if (event === 'rename' && child === path.basename(target)) root.lostRoot?.(root.project);
+    if (root) checkLocation(root);
+  }
+
+  // A move and restore can be over before the next identity check. Watch
+  // each actual entry from its parent, including the workspace alias. A
+  // self-rename alone is indistinguishable from a namesake child event.
+  watchLocation(): void {
+    const state = this.tracking;
+    if (!state) return;
+    const seen = new Set<string>();
+    const lost = () => {if (state.review === this) state.forgetEntry();};
+    for (let target of [state.project.root,state.project.folder]) {
+      while (target !== path.dirname(target) && !seen.has(target)) {
+        seen.add(target);
+        const name = path.basename(target);
+        target = path.dirname(target);
+        const watcher = this.watch(target,(event,child) => {
+          if (state.review !== this) return;
+          if (!child) lost();
+          else if (event === 'rename' && child === name) state.lostRoot?.(state.project);
         });
-        parent.on('error',lostEvents);
-        this.parents.push(parent);
+        watcher.on('error',lost);
+        this.parents.push(watcher);
       }
-      checkLocation(root);
     }
   }
 
@@ -269,9 +279,14 @@ export class InputReview {
     this.checkDestination();
   }
 
+  private revokeLaunch(): void {
+    // Auto Save verification can outlive the operation that requested it.
+    if (this.tracking?.review === this) this.tracking.executing?.revokeLaunch?.();
+  }
+
   destinationChanged(name: string): void {
     this.moved ??= name;
-    this.tracking?.executing?.revokeLaunch?.();
+    this.revokeLaunch();
   }
 
   checkDestination(): void {
@@ -375,7 +390,7 @@ export class InputReview {
     const proof = this.proofs.get(name);
     const expected = this.stamps ? this.stamps.get(name) : proof?.value;
     if (value && value === expected && (!text || text === proof?.text)) return;
-    this.tracking?.executing?.revokeLaunch?.();
+    this.revokeLaunch();
     const first = this.changes.get(name);
     if (first) {
       if (first.stamp !== value || (text && first.text && text !== first.text)) first.stamp = undefined;
